@@ -1,21 +1,27 @@
 name: Reproduce SAIREDA historical build
 on:
   push:
-    branches: [research/saireda-reproduce]
+    branches: [research/saireda-resume-oldserver]
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: saireda-reproduce-proart
+  group: saireda-reproduce-oldserver
   cancel-in-progress: false
 jobs:
   reproduce:
-    runs-on: [self-hosted, Linux, X64, proart]
+    runs-on: self-hosted
     timeout-minutes: 240
     defaults:
       run:
         shell: bash
     steps:
+      - name: Confirm oldserver before accessing its local build cache
+        run: |
+          if [[ "$RUNNER_NAME" != oldserver ]]; then
+            echo "::error::This resume job requires oldserver; got $RUNNER_NAME"
+            exit 1
+          fi
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -59,6 +65,15 @@ jobs:
           [[ "$llvm_commit" =~ ^[0-9a-f]{40}$ ]]
           checkout_pinned circt/llvm circt/llvm "$llvm_commit"
           checkout_pinned z3 Z3Prover/z3 refs/tags/z3-4.8.11
+      - name: Apply historical LLVM compiler compatibility fix
+        run: |
+          set -euxo pipefail
+          header="$SAIREDA_DEPS/circt/llvm/llvm/include/llvm/Support/Signals.h"
+          if ! grep -q '^#include <cstdint>' "$header"; then
+            grep -q '^#include <string>' "$header"
+            sed -i '/^#include <string>/i #include <cstdint>' "$header"
+          fi
+          git -C "$SAIREDA_DEPS/circt/llvm" diff -- llvm/include/llvm/Support/Signals.h
       - name: Build pinned LLVM and CIRCT
         run: |
           set -euxo pipefail
