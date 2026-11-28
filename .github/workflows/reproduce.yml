@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   reproduce:
-    runs-on: self-hosted
+    runs-on: [self-hosted, Linux, X64, proart]
     timeout-minutes: 240
     defaults:
       run:
