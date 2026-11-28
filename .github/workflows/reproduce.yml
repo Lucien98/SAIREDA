@@ -7,7 +7,7 @@ permissions:
   contents: read
 concurrency:
   group: saireda-reproduce-proart
-  cancel-in-progress: false
+  cancel-in-progress: true
 jobs:
   reproduce:
     runs-on: [self-hosted, Linux, X64, proart]
