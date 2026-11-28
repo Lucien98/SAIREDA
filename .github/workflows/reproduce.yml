@@ -59,6 +59,15 @@ jobs:
           [[ "$llvm_commit" =~ ^[0-9a-f]{40}$ ]]
           checkout_pinned circt/llvm circt/llvm "$llvm_commit"
           checkout_pinned z3 Z3Prover/z3 refs/tags/z3-4.8.11
+      - name: Apply historical LLVM compiler compatibility fix
+        run: |
+          set -euxo pipefail
+          header="$SAIREDA_DEPS/circt/llvm/llvm/include/llvm/Support/Signals.h"
+          if ! grep -q '^#include <cstdint>' "$header"; then
+            grep -q '^#include <string>' "$header"
+            sed -i '/^#include <string>/i #include <cstdint>' "$header"
+          fi
+          git -C "$SAIREDA_DEPS/circt/llvm" diff -- llvm/include/llvm/Support/Signals.h
       - name: Build pinned LLVM and CIRCT
         run: |
           set -euxo pipefail
