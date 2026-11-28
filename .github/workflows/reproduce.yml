@@ -36,7 +36,7 @@ jobs:
           git -C circt fetch --depth=1 origin 688bd0d6f39f20367a305317ca5891dddc301c8f
           git -C circt checkout --detach FETCH_HEAD
           git -C circt submodule update --init --depth 1 llvm
-          cmake -S circt/llvm/llvm -B circt/llvm/build -G "Unix Makefiles" -DLLVM_ENABLE_PROJECTS=mlir -DLLVM_TARGETS_TO_BUILD=host -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_ASSERTIONS=ON -DLLVM_INCLUDE_TESTS=OFF -DLLVM_ENABLE_BINDINGS=OFF
+          cmake -S circt/llvm/llvm -B circt/llvm/build -G "Unix Makefiles" -DLLVM_ENABLE_PROJECTS=mlir -DLLVM_TARGETS_TO_BUILD=host -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_ASSERTIONS=ON -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF -DLLVM_BUILD_BENCHMARKS=OFF -DLLVM_ENABLE_BINDINGS=OFF
           cmake --build circt/llvm/build --parallel 2
           cmake -S circt -B circt/build -G "Unix Makefiles" -DMLIR_DIR="$PWD/circt/llvm/build/lib/cmake/mlir" -DLLVM_DIR="$PWD/circt/llvm/build/lib/cmake/llvm" -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_ASSERTIONS=ON
           cmake --build circt/build --parallel 2
