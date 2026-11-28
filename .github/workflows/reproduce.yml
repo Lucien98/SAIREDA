@@ -19,23 +19,50 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Check tools and prepare isolated dependency directory
+      - name: Check tools and prepare persistent dependency directory
         run: |
           set -euxo pipefail
           for tool in git cmake make gcc g++ python3; do command -v "$tool"; done
-          df -h .
-          mkdir -p "$RUNNER_TEMP/saireda-deps"
+          deps="$HOME/.cache/saireda/historical-688bd0d-z3-4.8.11"
+          mkdir -p "$deps"
+          df -h "$deps"
+          echo "SAIREDA_DEPS=$deps" >> "$GITHUB_ENV"
+      - name: Fetch pinned sources with SSH preference and HTTPS fallback
+        run: |
+          set -euo pipefail
+          cd "$SAIREDA_DEPS"
+          export GIT_TERMINAL_PROMPT=0
+          export GIT_SSH_COMMAND='ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=yes'
+          checkout_pinned() {
+            local dir="$1" repo="$2" ref="$3" spec="$3" url attempt
+            if [[ "$ref" == refs/tags/* ]]; then spec="$ref:$ref"; fi
+            if [[ ! -e "$dir/.git" ]]; then git init "$dir"; fi
+            if ! git -C "$dir" cat-file -e "$ref^{commit}" 2>/dev/null; then
+              local fetched=0
+              for attempt in 1 2 3; do
+                for url in "git@github.com:$repo.git" "ssh://git@ssh.github.com:443/$repo.git" "https://github.com/$repo.git"; do
+                  echo "Fetching $repo at $ref via $url (attempt $attempt)"
+                  if git -C "$dir" -c http.version=HTTP/1.1 -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=120 fetch --depth=1 --no-tags "$url" "$spec"; then
+                    if git -C "$dir" cat-file -e "$ref^{commit}"; then fetched=1; break 2; fi
+                  fi
+                done
+                if [[ "$attempt" != 3 ]]; then sleep "$((15 * attempt))"; fi
+              done
+              if [[ "$fetched" != 1 ]]; then echo "::error::Unable to fetch $repo at $ref"; return 1; fi
+            fi
+            git -C "$dir" checkout --detach "$ref"
+            git -C "$dir" rev-parse HEAD
+          }
+          checkout_pinned circt llvm/circt 688bd0d6f39f20367a305317ca5891dddc301c8f
+          # Fetch exactly the LLVM gitlink recorded in the pinned CIRCT commit.
+          llvm_commit=$(git -C circt ls-tree HEAD llvm | awk '$1 == "160000" {print $3}')
+          [[ "$llvm_commit" =~ ^[0-9a-f]{40}$ ]]
+          checkout_pinned circt/llvm circt/llvm "$llvm_commit"
+          checkout_pinned z3 Z3Prover/z3 refs/tags/z3-4.8.11
       - name: Build pinned LLVM and CIRCT
         run: |
           set -euxo pipefail
-          cd "$RUNNER_TEMP/saireda-deps"
-          if [ ! -d circt/.git ]; then
-            git init circt
-            git -C circt remote add origin https://github.com/llvm/circt.git
-          fi
-          git -C circt fetch --depth=1 origin 688bd0d6f39f20367a305317ca5891dddc301c8f
-          git -C circt checkout --detach FETCH_HEAD
-          git -C circt submodule update --init --depth 1 llvm
+          cd "$SAIREDA_DEPS"
           cmake -S circt/llvm/llvm -B circt/llvm/build -G "Unix Makefiles" -DLLVM_ENABLE_PROJECTS=mlir -DLLVM_TARGETS_TO_BUILD=host -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_ASSERTIONS=ON -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF -DLLVM_BUILD_BENCHMARKS=OFF -DLLVM_ENABLE_BINDINGS=OFF
           cmake --build circt/llvm/build --parallel 2
           cmake -S circt -B circt/build -G "Unix Makefiles" -DMLIR_DIR="$PWD/circt/llvm/build/lib/cmake/mlir" -DLLVM_DIR="$PWD/circt/llvm/build/lib/cmake/llvm" -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_ASSERTIONS=ON
@@ -43,8 +70,7 @@ jobs:
       - name: Build Z3 4.8.11
         run: |
           set -euxo pipefail
-          cd "$RUNNER_TEMP/saireda-deps"
-          if [ ! -d z3/.git ]; then git clone --depth 1 --branch z3-4.8.11 https://github.com/Z3Prover/z3.git z3; fi
+          cd "$SAIREDA_DEPS"
           cmake -S z3 -B z3/build -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PWD/z3-install" -DZ3_BUILD_TEST_EXECUTABLES=OFF
           cmake --build z3/build --parallel 2
           cmake --install z3/build
@@ -55,7 +81,7 @@ jobs:
       - name: Build SAIREDA without changing algorithms
         run: |
           set -euxo pipefail
-          deps="$RUNNER_TEMP/saireda-deps"
+          deps="$SAIREDA_DEPS"
           sed -i "s|\[PATH_CIRCT\]|$deps/circt|g; s|\[PATH_Z3\]|$deps/z3-install|g" CMakeLists.txt
           cmake -S . -B build -DLLVM_DIR="$deps/circt/llvm/build/lib/cmake/llvm" -DMLIR_DIR="$deps/circt/llvm/build/lib/cmake/mlir"
           cmake --build build --parallel 2
