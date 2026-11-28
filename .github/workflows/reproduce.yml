@@ -12,14 +12,14 @@ jobs:
   reproduce:
     runs-on: [self-hosted, Linux, X64, proart]
     timeout-minutes: 240
+    outputs:
+      artifact_path: ${{ steps.prepare.outputs.artifact_path }}
     defaults:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
       - name: Check tools and prepare persistent dependency directory
+        id: prepare
         run: |
           set -euxo pipefail
           for tool in git cmake make gcc g++ python3; do command -v "$tool"; done
@@ -27,6 +27,12 @@ jobs:
           mkdir -p "$deps"
           df -h "$deps"
           echo "SAIREDA_DEPS=$deps" >> "$GITHUB_ENV"
+          src="$RUNNER_TEMP/saireda-src-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          out="$deps/results/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mkdir -p "$src" "$out"
+          echo "SAIREDA_SRC=$src" >> "$GITHUB_ENV"
+          echo "SAIREDA_OUTPUT=$out" >> "$GITHUB_ENV"
+          echo "artifact_path=$out" >> "$GITHUB_OUTPUT"
       - name: Fetch pinned sources with SSH preference and HTTPS fallback
         run: |
           set -euo pipefail
@@ -59,6 +65,9 @@ jobs:
           [[ "$llvm_commit" =~ ^[0-9a-f]{40}$ ]]
           checkout_pinned circt/llvm circt/llvm "$llvm_commit"
           checkout_pinned z3 Z3Prover/z3 refs/tags/z3-4.8.11
+          # The fork is public; fetch the exact workflow commit without actions/checkout.
+          checkout_pinned "$SAIREDA_SRC" Lucien98/SAIREDA "$GITHUB_SHA"
+          test "$(git -C "$SAIREDA_SRC" rev-parse HEAD)" = "$GITHUB_SHA"
       - name: Apply historical LLVM compiler compatibility fix
         run: |
           set -euxo pipefail
@@ -90,6 +99,7 @@ jobs:
       - name: Build SAIREDA without changing algorithms
         run: |
           set -euxo pipefail
+          cd "$SAIREDA_SRC"
           deps="$SAIREDA_DEPS"
           sed -i "s|\[PATH_CIRCT\]|$deps/circt|g; s|\[PATH_Z3\]|$deps/z3-install|g" CMakeLists.txt
           cmake -S . -B build -DLLVM_DIR="$deps/circt/llvm/build/lib/cmake/llvm" -DMLIR_DIR="$deps/circt/llvm/build/lib/cmake/mlir"
@@ -98,16 +108,38 @@ jobs:
       - name: Generate fresh and optimized reference designs
         run: |
           set -euxo pipefail
-          mkdir -p output/verilog
+          cd "$SAIREDA_SRC"
+          mkdir -p "$SAIREDA_OUTPUT"
           for name in KeccakChi PresentSboxAndOpt PrinceSboxAndOpt; do
             for rule in std sni; do
-              ./build/saireda -i="designs/$name.lo.fir" --firrtl-to-secfir --insert-combinatorial-logic-hierarchy --xag-transformation --set-share-attribute --insert-gadgets='masking=doubleSni' --flatten-combinatorial-logic-hierarchy --distribute-randomness="order=2 activeOrder=0 rule=$rule uniqueRand=non" --insert-gadget-logic='order=2 activeOrder=0' --pass-statistics -o="output/verilog/${name}_${rule}.v" >"output/verilog/${name}_${rule}.log" 2>&1 || { cat "output/verilog/${name}_${rule}.log"; exit 1; }
-              test -s "output/verilog/${name}_${rule}.v"
+              ./build/saireda -i="designs/$name.lo.fir" --firrtl-to-secfir --insert-combinatorial-logic-hierarchy --xag-transformation --set-share-attribute --insert-gadgets='masking=doubleSni' --flatten-combinatorial-logic-hierarchy --distribute-randomness="order=2 activeOrder=0 rule=$rule uniqueRand=non" --insert-gadget-logic='order=2 activeOrder=0' --pass-statistics -o="${SAIREDA_OUTPUT}/${name}_${rule}.v" >"${SAIREDA_OUTPUT}/${name}_${rule}.log" 2>&1 || { cat "${SAIREDA_OUTPUT}/${name}_${rule}.log"; exit 1; }
+              test -s "${SAIREDA_OUTPUT}/${name}_${rule}.v"
             done
           done
-      - uses: actions/upload-artifact@v4
+      - name: Record persistent result location
         if: always()
+        run: |
+          if [[ -n "${SAIREDA_OUTPUT:-}" ]]; then
+            echo "Results retained on ProArt: $SAIREDA_OUTPUT"
+            ls -lah "$SAIREDA_OUTPUT"
+          fi
+  upload:
+    name: Upload retained results (independent of compilation)
+    needs: reproduce
+    if: ${{ !cancelled() && needs.reproduce.outputs.artifact_path != '' }}
+    runs-on: [self-hosted, Linux, X64, proart]
+    timeout-minutes: 20
+    steps:
+      - name: Check local retained output
+        env:
+          RESULT_PATH: ${{ needs.reproduce.outputs.artifact_path }}
+        run: |
+          set -eu
+          test -d "$RESULT_PATH"
+          ls -lah "$RESULT_PATH"
+      - uses: actions/upload-artifact@v4
         with:
           name: saireda-reference-designs
-          path: output/verilog/
+          path: ${{ needs.reproduce.outputs.artifact_path }}
           if-no-files-found: ignore
+          overwrite: true
