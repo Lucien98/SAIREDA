@@ -1,0 +1,78 @@
+name: Reproduce SAIREDA historical build
+on:
+  push:
+    branches: [research/saireda-reproduce]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: saireda-reproduce
+  cancel-in-progress: false
+jobs:
+  reproduce:
+    runs-on: self-hosted
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check tools and prepare isolated dependency directory
+        run: |
+          set -euxo pipefail
+          for tool in git cmake make gcc g++ python3; do command -v "$tool"; done
+          df -h .
+          mkdir -p "$RUNNER_TEMP/saireda-deps"
+      - name: Build pinned LLVM and CIRCT
+        run: |
+          set -euxo pipefail
+          cd "$RUNNER_TEMP/saireda-deps"
+          if [ ! -d circt/.git ]; then
+            git init circt
+            git -C circt remote add origin https://github.com/llvm/circt.git
+          fi
+          git -C circt fetch --depth=1 origin 688bd0d6f39f20367a305317ca5891dddc301c8f
+          git -C circt checkout --detach FETCH_HEAD
+          git -C circt submodule update --init --depth 1 llvm
+          cmake -S circt/llvm/llvm -B circt/llvm/build -G "Unix Makefiles" -DLLVM_ENABLE_PROJECTS=mlir -DLLVM_TARGETS_TO_BUILD=host -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_ASSERTIONS=ON -DLLVM_INCLUDE_TESTS=OFF -DLLVM_ENABLE_BINDINGS=OFF
+          cmake --build circt/llvm/build --parallel 2
+          cmake -S circt -B circt/build -G "Unix Makefiles" -DMLIR_DIR="$PWD/circt/llvm/build/lib/cmake/mlir" -DLLVM_DIR="$PWD/circt/llvm/build/lib/cmake/llvm" -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_ASSERTIONS=ON
+          cmake --build circt/build --parallel 2
+      - name: Build Z3 4.8.11
+        run: |
+          set -euxo pipefail
+          cd "$RUNNER_TEMP/saireda-deps"
+          if [ ! -d z3/.git ]; then git clone --depth 1 --branch z3-4.8.11 https://github.com/Z3Prover/z3.git z3; fi
+          cmake -S z3 -B z3/build -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PWD/z3-install" -DZ3_BUILD_TEST_EXECUTABLES=OFF
+          cmake --build z3/build --parallel 2
+          cmake --install z3/build
+          mkdir -p z3-install/bin
+          lib=$(find "$PWD/z3-install" -name libz3.so -print -quit)
+          test -n "$lib"
+          if [ "$lib" != "$PWD/z3-install/bin/libz3.so" ]; then ln -sf "$lib" z3-install/bin/libz3.so; fi
+      - name: Build SAIREDA without changing algorithms
+        run: |
+          set -euxo pipefail
+          deps="$RUNNER_TEMP/saireda-deps"
+          sed -i "s|\[PATH_CIRCT\]|$deps/circt|g; s|\[PATH_Z3\]|$deps/z3-install|g" CMakeLists.txt
+          cmake -S . -B build -DLLVM_DIR="$deps/circt/llvm/build/lib/cmake/llvm" -DMLIR_DIR="$deps/circt/llvm/build/lib/cmake/mlir"
+          cmake --build build --parallel 2
+          ./build/saireda -h
+      - name: Generate fresh and optimized reference designs
+        run: |
+          set -euxo pipefail
+          mkdir -p output/verilog
+          for name in KeccakChi PresentSboxAndOpt PrinceSboxAndOpt; do
+            for rule in std sni; do
+              ./build/saireda -i="designs/$name.lo.fir" --firrtl-to-secfir --insert-combinatorial-logic-hierarchy --xag-transformation --set-share-attribute --insert-gadgets='masking=doubleSni' --flatten-combinatorial-logic-hierarchy --distribute-randomness="order=2 activeOrder=0 rule=$rule uniqueRand=non" --insert-gadget-logic='order=2 activeOrder=0' --pass-statistics -o="output/verilog/${name}_${rule}.v" >"output/verilog/${name}_${rule}.log" 2>&1 || { cat "output/verilog/${name}_${rule}.log"; exit 1; }
+              test -s "output/verilog/${name}_${rule}.v"
+            done
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: saireda-reference-designs
+          path: output/verilog/
+          if-no-files-found: ignore
