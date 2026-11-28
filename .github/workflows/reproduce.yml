@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: saireda-reproduce
+  group: saireda-reproduce-proart
   cancel-in-progress: false
 jobs:
   reproduce:
