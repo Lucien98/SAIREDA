@@ -1,149 +1,36 @@
-name: Reproduce SAIREDA historical build
+name: Retrieve completed SAIREDA results on oldserver
 on:
   push:
     branches: [research/saireda-reproduce]
   workflow_dispatch:
 permissions:
   contents: read
+# Retain the old concurrency group to supersede the obsolete ProArt run.
 concurrency:
   group: saireda-reproduce-proart
   cancel-in-progress: true
 jobs:
-  reproduce:
-    runs-on: [self-hosted, Linux, X64, proart]
-    timeout-minutes: 240
-    outputs:
-      artifact_path: ${{ steps.prepare.outputs.artifact_path }}
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - name: Check tools and prepare persistent dependency directory
-        id: prepare
-        run: |
-          set -euxo pipefail
-          for tool in git cmake make gcc g++ python3; do command -v "$tool"; done
-          deps="$HOME/.cache/saireda/historical-688bd0d-z3-4.8.11"
-          mkdir -p "$deps"
-          df -h "$deps"
-          echo "SAIREDA_DEPS=$deps" >> "$GITHUB_ENV"
-          src="$RUNNER_TEMP/saireda-src-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          out="$deps/results/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          mkdir -p "$src" "$out"
-          echo "SAIREDA_SRC=$src" >> "$GITHUB_ENV"
-          echo "SAIREDA_OUTPUT=$out" >> "$GITHUB_ENV"
-          echo "artifact_path=$out" >> "$GITHUB_OUTPUT"
-      - name: Fetch pinned sources with SSH preference and HTTPS fallback
-        run: |
-          set -euo pipefail
-          cd "$SAIREDA_DEPS"
-          export GIT_TERMINAL_PROMPT=0
-          export GIT_SSH_COMMAND='ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=yes'
-          checkout_pinned() {
-            local dir="$1" repo="$2" ref="$3" spec="$3" url attempt
-            if [[ "$ref" == refs/tags/* ]]; then spec="$ref:$ref"; fi
-            if [[ ! -e "$dir/.git" ]]; then git init "$dir"; fi
-            if ! git -C "$dir" cat-file -e "$ref^{commit}" 2>/dev/null; then
-              local fetched=0
-              for attempt in 1 2 3; do
-                for url in "git@github.com:$repo.git" "ssh://git@ssh.github.com:443/$repo.git" "https://github.com/$repo.git"; do
-                  echo "Fetching $repo at $ref via $url (attempt $attempt)"
-                  if git -C "$dir" -c http.version=HTTP/1.1 -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=120 fetch --depth=1 --no-tags "$url" "$spec"; then
-                    if git -C "$dir" cat-file -e "$ref^{commit}"; then fetched=1; break 2; fi
-                  fi
-                done
-                if [[ "$attempt" != 3 ]]; then sleep "$((15 * attempt))"; fi
-              done
-              if [[ "$fetched" != 1 ]]; then echo "::error::Unable to fetch $repo at $ref"; return 1; fi
-            fi
-            git -C "$dir" checkout --detach "$ref"
-            git -C "$dir" rev-parse HEAD
-          }
-          checkout_pinned circt llvm/circt 688bd0d6f39f20367a305317ca5891dddc301c8f
-          # Fetch exactly the LLVM gitlink recorded in the pinned CIRCT commit.
-          llvm_commit=$(git -C circt ls-tree HEAD llvm | awk '$1 == "160000" {print $3}')
-          [[ "$llvm_commit" =~ ^[0-9a-f]{40}$ ]]
-          checkout_pinned circt/llvm circt/llvm "$llvm_commit"
-          checkout_pinned z3 Z3Prover/z3 refs/tags/z3-4.8.11
-          # The fork is public; fetch the exact workflow commit without actions/checkout.
-          checkout_pinned "$SAIREDA_SRC" Lucien98/SAIREDA "$GITHUB_SHA"
-          test "$(git -C "$SAIREDA_SRC" rev-parse HEAD)" = "$GITHUB_SHA"
-      - name: Apply historical LLVM compiler compatibility fix
-        run: |
-          set -euxo pipefail
-          header="$SAIREDA_DEPS/circt/llvm/llvm/include/llvm/Support/Signals.h"
-          if ! grep -q '^#include <cstdint>' "$header"; then
-            grep -q '^#include <string>' "$header"
-            sed -i '/^#include <string>/i #include <cstdint>' "$header"
-          fi
-          git -C "$SAIREDA_DEPS/circt/llvm" diff -- llvm/include/llvm/Support/Signals.h
-      - name: Build pinned LLVM and CIRCT
-        run: |
-          set -euxo pipefail
-          cd "$SAIREDA_DEPS"
-          cmake -S circt/llvm/llvm -B circt/llvm/build -G "Unix Makefiles" -DLLVM_ENABLE_PROJECTS=mlir -DLLVM_TARGETS_TO_BUILD=host -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_ASSERTIONS=ON -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF -DLLVM_BUILD_BENCHMARKS=OFF -DLLVM_ENABLE_BINDINGS=OFF
-          cmake --build circt/llvm/build --parallel 2
-          cmake -S circt -B circt/build -G "Unix Makefiles" -DMLIR_DIR="$PWD/circt/llvm/build/lib/cmake/mlir" -DLLVM_DIR="$PWD/circt/llvm/build/lib/cmake/llvm" -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_ASSERTIONS=ON
-          cmake --build circt/build --parallel 2
-      - name: Build Z3 4.8.11
-        run: |
-          set -euxo pipefail
-          cd "$SAIREDA_DEPS"
-          cmake -S z3 -B z3/build -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PWD/z3-install" -DZ3_BUILD_TEST_EXECUTABLES=OFF
-          cmake --build z3/build --parallel 2
-          cmake --install z3/build
-          mkdir -p z3-install/bin
-          lib=$(find "$PWD/z3-install" -name libz3.so -print -quit)
-          test -n "$lib"
-          if [ "$lib" != "$PWD/z3-install/bin/libz3.so" ]; then ln -sf "$lib" z3-install/bin/libz3.so; fi
-          libdir=$(dirname "$lib")
-          test -r "$libdir/libz3.so.4.8"
-          echo "LD_LIBRARY_PATH=$libdir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
-      - name: Build SAIREDA without changing algorithms
-        run: |
-          set -euxo pipefail
-          cd "$SAIREDA_SRC"
-          deps="$SAIREDA_DEPS"
-          sed -i "s|\[PATH_CIRCT\]|$deps/circt|g; s|\[PATH_Z3\]|$deps/z3-install|g" CMakeLists.txt
-          cmake -S . -B build -DLLVM_DIR="$deps/circt/llvm/build/lib/cmake/llvm" -DMLIR_DIR="$deps/circt/llvm/build/lib/cmake/mlir"
-          cmake --build build --parallel 2
-          ldd ./build/saireda
-          ./build/saireda -h
-      - name: Generate fresh and optimized reference designs
-        run: |
-          set -euxo pipefail
-          cd "$SAIREDA_SRC"
-          mkdir -p "$SAIREDA_OUTPUT"
-          for name in KeccakChi PresentSboxAndOpt PrinceSboxAndOpt; do
-            for rule in std sni; do
-              ./build/saireda -i="designs/$name.lo.fir" --firrtl-to-secfir --insert-combinatorial-logic-hierarchy --xag-transformation --set-share-attribute --insert-gadgets='masking=doubleSni' --flatten-combinatorial-logic-hierarchy --distribute-randomness="order=2 activeOrder=0 rule=$rule uniqueRand=non" --insert-gadget-logic='order=2 activeOrder=0' --pass-statistics -o="${SAIREDA_OUTPUT}/${name}_${rule}.v" >"${SAIREDA_OUTPUT}/${name}_${rule}.log" 2>&1 || { cat "${SAIREDA_OUTPUT}/${name}_${rule}.log"; exit 1; }
-              test -s "${SAIREDA_OUTPUT}/${name}_${rule}.v"
-            done
-          done
-      - name: Record persistent result location
-        if: always()
-        run: |
-          if [[ -n "${SAIREDA_OUTPUT:-}" ]]; then
-            echo "Results retained on ProArt: $SAIREDA_OUTPUT"
-            ls -lah "$SAIREDA_OUTPUT"
-          fi
   upload:
-    name: Upload retained results (independent of compilation)
-    needs: reproduce
-    if: ${{ !cancelled() && needs.reproduce.outputs.artifact_path != '' }}
-    runs-on: [self-hosted, Linux, X64, proart]
+    runs-on: [self-hosted, Linux, X64, oldserver]
     timeout-minutes: 20
     steps:
-      - name: Check local retained output
-        env:
-          RESULT_PATH: ${{ needs.reproduce.outputs.artifact_path }}
+      - name: Confirm host and validate previously generated results
+        shell: bash
         run: |
-          set -eu
-          test -d "$RESULT_PATH"
-          ls -lah "$RESULT_PATH"
+          set -euo pipefail
+          test "$RUNNER_NAME" = oldserver
+          dir="$HOME/.cache/saireda/historical-688bd0d-z3-4.8.11/results/46151983518-1"
+          cd "$dir"
+          for name in KeccakChi PresentSboxAndOpt PrinceSboxAndOpt; do
+            for rule in std sni; do
+              test -s "${name}_${rule}.v"
+              test -s "${name}_${rule}.log"
+            done
+          done
+          sha256sum *.v *.log
+          echo "RESULT_PATH=$dir" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@v4
         with:
           name: saireda-reference-designs
-          path: ${{ needs.reproduce.outputs.artifact_path }}
-          if-no-files-found: ignore
-          overwrite: true
+          path: ${{ env.RESULT_PATH }}
+          if-no-files-found: error
