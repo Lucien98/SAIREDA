@@ -1,0 +1,32 @@
+name: SAIREDA runner readiness
+on:
+  push:
+    branches: [research/saireda-runner-check]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  readiness:
+    runs-on: self-hosted
+    timeout-minutes: 5
+    steps:
+      - name: Check historical build prerequisites
+        shell: bash
+        run: |
+          for tool in cmake ninja git clang++ g++ llvm-config llvm-config-12 saireda; do
+            if command -v "$tool" >/dev/null 2>&1; then
+              printf '%s: available\n' "$tool"
+            else
+              printf '%s: not on PATH\n' "$tool"
+            fi
+          done
+          for tool in llvm-config llvm-config-12; do
+            if command -v "$tool" >/dev/null 2>&1; then "$tool" --version; fi
+          done
+          for var in CIRCT_PATH Z3_PATH LLVM_DIR MLIR_DIR; do
+            if [[ -n "${!var:-}" && -d "${!var}" ]]; then
+              printf '%s: configured directory\n' "$var"
+            else
+              printf '%s: not configured\n' "$var"
+            fi
+          done
