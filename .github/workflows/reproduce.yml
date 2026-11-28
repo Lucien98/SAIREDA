@@ -96,6 +96,9 @@ jobs:
           lib=$(find "$PWD/z3-install" -name libz3.so -print -quit)
           test -n "$lib"
           if [ "$lib" != "$PWD/z3-install/bin/libz3.so" ]; then ln -sf "$lib" z3-install/bin/libz3.so; fi
+          libdir=$(dirname "$lib")
+          test -r "$libdir/libz3.so.4.8"
+          echo "LD_LIBRARY_PATH=$libdir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
       - name: Build SAIREDA without changing algorithms
         run: |
           set -euxo pipefail
@@ -104,6 +107,7 @@ jobs:
           sed -i "s|\[PATH_CIRCT\]|$deps/circt|g; s|\[PATH_Z3\]|$deps/z3-install|g" CMakeLists.txt
           cmake -S . -B build -DLLVM_DIR="$deps/circt/llvm/build/lib/cmake/llvm" -DMLIR_DIR="$deps/circt/llvm/build/lib/cmake/mlir"
           cmake --build build --parallel 2
+          ldd ./build/saireda
           ./build/saireda -h
       - name: Generate fresh and optimized reference designs
         run: |
