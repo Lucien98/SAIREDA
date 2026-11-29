@@ -28,7 +28,6 @@ jobs:
           echo "out=$out" >> "$GITHUB_OUTPUT"
           python3 - "$out" <<'PY'
           import re
-          import shutil
           import sys
           from pathlib import Path
 
@@ -40,7 +39,7 @@ jobs:
               gates = re.findall(r"^    node (\w+) = (\w+)\(([^)]+)\)", source, re.M)
               drivers = dict(re.findall(r"^    (io_\w+) <= (\w+)", source, re.M))
               assert len(inputs) == len(outputs) and set(outputs) == set(drivers)
-              for iterations in (2, 3):
+              for iterations in (4, 6):
                   name = design + str(iterations)
                   lines = ["circuit " + name + " :", "  module " + name + " :",
                            "    input clock : Clock", "    input reset : UInt<1>"]
@@ -56,11 +55,9 @@ jobs:
                       state = [values[drivers[x]] for x in outputs]
                   lines.extend(f"    {x} <= {v}" for x, v in zip(outputs, state))
                   (out / (name + ".lo.fir")).write_text("\n".join(lines) + "\n")
-          for design in ("AesSboxOpt", "AesSboxCanright"):
-              shutil.copyfile(Path("designs") / (design + ".lo.fir"), out / (design + ".lo.fir"))
           PY
           printf 'design\trule\texit_code\tverilog_bytes\n' > "$out/generation.tsv"
-          for fir in "$out"/Keccak*.fir "$out"/Present*.fir "$out"/Prince*.fir "$out"/Aes*.fir; do
+          for fir in "$out"/Keccak*.fir "$out"/Present*.fir "$out"/Prince*.fir; do
             stem="${fir%.lo.fir}"
             for rule in std sni; do
               echo "Compiling ${stem##*/} ($rule)"
