@@ -1,4 +1,4 @@
-name: Compile published reference permutations
+name: Compile complete reference ciphers
 on:
   push:
     branches: [research/saireda-composition-audit]
@@ -25,49 +25,65 @@ jobs:
           echo "BENCH_OUT=$out" >> "$GITHUB_ENV"
           echo "SAIREDA_COMPILER=$src/build/saireda" >> "$GITHUB_ENV"
           echo "LD_LIBRARY_PATH=$deps/z3-install/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
-          cp designs/AesParallelOpt_{2,4}.lo.fir "$out/quick/"
-          python3 - "$out" <<'REFERENCE_INPUTS'
-          """Unmasked Keccak-p[25,n] in the Boolean FIRRTL subset, following FIPS 202."""
-          from functools import reduce
-          from pathlib import Path
+          cp designs/AesFullBoyar.lo.fir "$out/full/"
+          python3 - designs/PresentSboxAndOpt.lo.fir "$out/quick/Present80.lo.fir" <<'REFERENCE_INPUT'
+          """Unmasked full PRESENT-80 with the published SAIREDA S-box and registered rounds."""
+          import re
           import sys
+          from pathlib import Path
 
 
-          def permutation(rounds):
-              name = f"KeccakP25R{rounds}"
-              lines = [f"circuit {name} :", f"  module {name} :",
-                       "    input clock : Clock", "    input reset : UInt<1>"]
-              for port, sense in (("i", "input"), ("o", "output")):
-                  lines.extend(f"    {sense} io_{port}{i:02d} : UInt<1>" for i in range(25))
-              def gate(op, *operands):
-                  node = f"n{len(lines)}"
-                  lines.append(f"    node {node} = {op}({', '.join(operands)})")
-                  return node
-              def exclusive(a, b):
-                  return gate("xor", a, b)
-              state = {(x, y): f"io_i{x+5*y:02d}" for x in range(5) for y in range(5)}
-              # Least significant bit of the standard round constants for rounds 0..11.
-              constants = [1,0,0,0,1,1,1,1,0,0,1,0]
-              for rnd in range(12-rounds, 12):
-                  c = [reduce(exclusive, (state[x,y] for y in range(5))) for x in range(5)]
-                  d = [exclusive(c[(x-1)%5], c[(x+1)%5]) for x in range(5)]
-                  # A rotation on a one-bit lane is the identity.
-                  b = {(y,(2*x+3*y)%5): exclusive(state[x,y],d[x]) for x,y in state}
-                  state = {(x,y): exclusive(b[x,y], gate("and",gate("not",b[(x+1)%5,y]),b[(x+2)%5,y]))
-                           for x,y in state}
-                  if constants[rnd]:
-                      state[0,0] = gate("not",state[0,0])
-              lines.extend(f"    io_o{x+5*y:02d} <= {state[x,y]}" for x,y in state)
-              return name, "\n".join(lines)+"\n"
+          def emit(sbox_path):
+              module="Present80"
+              lines=[f"circuit {module} :",f"  module {module} :","    input clock : Clock",
+                     "    input reset : UInt<1>"]
+              # Conventional least-significant bit first. The upstream S-box uses the
+              # reverse port ordering on both its inputs and its outputs.
+              inputs=[f"io_i{j:03d}" for j in range(144)]
+              outputs=[f"io_o{j:03d}" for j in range(64)]
+              lines += [f"    input {v} : UInt<1>" for v in inputs]
+              lines += [f"    output {v} : UInt<1>" for v in outputs]
+              src=sbox_path.read_text()
+              nodes=re.findall(r"^    node (\w+) = (\w+)\(([^)]+)\)",src,re.M)
+              drivers=dict(re.findall(r"^    (io_o\d) <= (\w+)",src,re.M))
+              def gate(op,*args):
+                  dest=f"n{len(lines)}"
+                  lines.append(f"    node {dest} = {op}({', '.join(args)})")
+                  return dest
+              def sbox(bits):
+                  env={f"io_i{3-j}":x for j,x in enumerate(bits)}
+                  for dest,op,args in nodes:
+                      env[dest]=gate(op,*(env[x.strip()] for x in args.split(',')))
+                  return [env[drivers[f"io_o{3-j}"]] for j in range(4)]
+              def registered(bits):
+                  result=[]
+                  for v in bits:
+                      reg=f"q{len(lines)}"
+                      lines.extend([f"    reg {reg} : UInt<1>, clock",f"    {reg} <= {v}"])
+                      result.append(reg)
+                  return result
+              state,key=inputs[:64],inputs[64:]
+              for rnd in range(1,32):
+                  keyed=[gate("xor",v,key[i+16]) for i,v in enumerate(state)]
+                  boxes=sum((sbox(keyed[i:i+4]) for i in range(0,64,4)),[])
+                  permuted=[None]*64
+                  for i,v in enumerate(boxes):
+                      permuted[(16*i)%63 if i<63 else 63]=v
+                  key=key[-61:]+key[:-61]
+                  key[76:]=sbox(key[76:])
+                  for i in range(5):
+                      if rnd>>i&1: key[15+i]=gate("not",key[15+i])
+                  state=registered(permuted)
+                  key=registered(key)
+              for i,v in enumerate(state):
+                  value=gate("xor",v,key[i+16])
+                  lines.append(f"    {outputs[i]} <= {value}")
+              return "\n".join(lines)+"\n"
 
 
-          if __name__ == "__main__":
-              for rounds in (2,12):
-                  name,source = permutation(rounds)
-                  (Path(sys.argv[1])/(name+".lo.fir")).write_text(source)
-          REFERENCE_INPUTS
-          mv "$out/KeccakP25R2.lo.fir" "$out/quick/"
-          mv "$out/KeccakP25R12.lo.fir" "$out/full/"
+          if __name__=="__main__":
+              Path(sys.argv[2]).write_text(emit(Path(sys.argv[1])))
+          REFERENCE_INPUT
           cat > "$out/compile-one-set" <<'COMPILE'
           set -euo pipefail
           ulimit -c 0
@@ -81,7 +97,7 @@ jobs:
               rtl="${stem}_${rule}.v"
               echo "Compiling $stem with $rule"
               status=0
-              timeout -k 10s 140s "$SAIREDA_COMPILER" -i="$file" --firrtl-to-secfir --insert-combinatorial-logic-hierarchy --xag-transformation --set-share-attribute --insert-gadgets='masking=doubleSni' --flatten-combinatorial-logic-hierarchy --distribute-randomness="order=2 activeOrder=0 rule=$rule uniqueRand=non" --insert-gadget-logic='order=2 activeOrder=0' --pass-statistics -o="$rtl" > "${stem}_${rule}.log" 2>&1 || status=$?
+              timeout -k 10s 180s "$SAIREDA_COMPILER" -i="$file" --firrtl-to-secfir --insert-combinatorial-logic-hierarchy --xag-transformation --set-share-attribute --insert-gadgets='masking=doubleSni' --flatten-combinatorial-logic-hierarchy --distribute-randomness="order=2 activeOrder=0 rule=$rule uniqueRand=non" --insert-gadget-logic='order=2 activeOrder=0' --pass-statistics -o="$rtl" > "${stem}_${rule}.log" 2>&1 || status=$?
               size=0
               if [[ -f "$rtl" ]]; then size=$(stat -c%s "$rtl"); fi
               printf '%s\t%s\t%d\t%d\n' "$stem" "$rule" "$status" "$size" | tee -a generation.tsv
@@ -91,19 +107,19 @@ jobs:
           sha256sum *.v *.lo.fir generation.tsv > SHA256SUMS
           sha256sum -c SHA256SUMS
           COMPILE
-      - name: Generate small reference netlists
+      - name: Generate PRESENT-80 netlists
         shell: bash
         run: bash "$BENCH_OUT/compile-one-set" "$BENCH_OUT/quick"
-      - name: Archive small reference netlists
+      - name: Archive PRESENT-80 netlists
         uses: actions/upload-artifact@v4
         with:
-          name: whole-reference-small
+          name: whole-present80
           path: ${{ steps.init.outputs.out }}/quick
-      - name: Generate complete small-width permutation
+      - name: Generate bundled AES netlists
         shell: bash
         run: bash "$BENCH_OUT/compile-one-set" "$BENCH_OUT/full"
-      - name: Archive complete permutation
+      - name: Archive bundled AES netlists
         uses: actions/upload-artifact@v4
         with:
-          name: whole-reference-full
+          name: whole-bundled-aes
           path: ${{ steps.init.outputs.out }}/full
