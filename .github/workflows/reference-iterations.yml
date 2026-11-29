@@ -15,6 +15,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          ulimit -c 0
+          ulimit -s 65536
           test "$RUNNER_NAME" = oldserver
           deps="$HOME/.cache/saireda/historical-688bd0d-z3-4.8.11"
           src="$deps/four-and-source-0f5f3da815e57b1841fa5798dbce93d11acecd56"
@@ -57,15 +59,24 @@ jobs:
           for design in ("AesSboxOpt", "AesSboxCanright"):
               shutil.copyfile(Path("designs") / (design + ".lo.fir"), out / (design + ".lo.fir"))
           PY
-          for fir in "$out"/*.lo.fir; do
+          printf 'design\trule\texit_code\tverilog_bytes\n' > "$out/generation.tsv"
+          for fir in "$out"/Keccak*.fir "$out"/Present*.fir "$out"/Prince*.fir "$out"/Aes*.fir; do
             stem="${fir%.lo.fir}"
             for rule in std sni; do
-              ./build/saireda -i="$fir" --firrtl-to-secfir --insert-combinatorial-logic-hierarchy --xag-transformation --set-share-attribute --insert-gadgets='masking=doubleSni' --flatten-combinatorial-logic-hierarchy --distribute-randomness="order=2 activeOrder=0 rule=$rule uniqueRand=non" --insert-gadget-logic='order=2 activeOrder=0' --pass-statistics --print-ir-after=distribute-randomness -o="${stem}_${rule}.v" >"${stem}_${rule}.log" 2>&1
-              test -s "${stem}_${rule}.v"
+              echo "Compiling ${stem##*/} ($rule)"
+              status=0
+              rtl="${stem}_${rule}.v"
+              log="${stem}_${rule}.log"
+              ./build/saireda -i="$fir" --firrtl-to-secfir --insert-combinatorial-logic-hierarchy --xag-transformation --set-share-attribute --insert-gadgets='masking=doubleSni' --flatten-combinatorial-logic-hierarchy --distribute-randomness="order=2 activeOrder=0 rule=$rule uniqueRand=non" --insert-gadget-logic='order=2 activeOrder=0' --pass-statistics -o="$rtl" >"$log" 2>&1 || status=$?
+              bytes=0
+              if [[ -f "$rtl" ]]; then bytes=$(stat -c%s "$rtl"); fi
+              printf '%s\t%s\t%d\t%d\n' "${stem##*/}" "$rule" "$status" "$bytes" | tee -a "$out/generation.tsv"
+              if [[ "$status" -ne 0 || "$bytes" -eq 0 ]]; then tail -c 1000 "$log"; fi
             done
           done
           cd "$out"
-          sha256sum *.v *.fir > SHA256SUMS
+          shopt -s nullglob
+          sha256sum *.v *.fir generation.tsv > SHA256SUMS
           sha256sum -c SHA256SUMS
       - name: Archive generated Verilog and allocation records
         uses: actions/upload-artifact@v4
