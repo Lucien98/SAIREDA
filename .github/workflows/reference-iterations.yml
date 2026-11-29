@@ -1,4 +1,4 @@
-name: Generate unrolled reference netlists
+name: Compile published reference permutations
 on:
   push:
     branches: [research/saireda-composition-audit]
@@ -8,76 +8,102 @@ permissions:
 jobs:
   generate:
     runs-on: [self-hosted, Linux, X64, oldserver]
-    timeout-minutes: 20
+    timeout-minutes: 23
     steps:
-      - name: Compile reference functions with the released DoubleSNI implementation
-        id: gen
+      - name: Prepare reference inputs
+        id: init
         shell: bash
         run: |
           set -euo pipefail
-          ulimit -c 0
-          ulimit -s 65536
-          test "$RUNNER_NAME" = oldserver
           deps="$HOME/.cache/saireda/historical-688bd0d-z3-4.8.11"
           src="$deps/four-and-source-0f5f3da815e57b1841fa5798dbce93d11acecd56"
           cd "$src"
           echo '066caf77c7b3fd815b5bec86ef7bf5b349d8243ca95537d96a984a83563379e6  build/saireda' | sha256sum -c -
-          export LD_LIBRARY_PATH="$deps/z3-install/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          out="$deps/results/reference-iterations-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          mkdir -p "$out"
+          out="$RUNNER_TEMP/reference-permutations-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mkdir -p "$out/quick" "$out/full"
           echo "out=$out" >> "$GITHUB_OUTPUT"
-          python3 - "$out" <<'PY'
-          import re
-          import sys
+          echo "BENCH_OUT=$out" >> "$GITHUB_ENV"
+          echo "SAIREDA_COMPILER=$src/build/saireda" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$deps/z3-install/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+          cp designs/AesParallelOpt_{2,4}.lo.fir "$out/quick/"
+          python3 - "$out" <<'REFERENCE_INPUTS'
+          """Unmasked Keccak-p[25,n] in the Boolean FIRRTL subset, following FIPS 202."""
+          from functools import reduce
           from pathlib import Path
+          import sys
 
-          out = Path(sys.argv[1])
-          for design in ("KeccakChi", "PresentSboxAndOpt", "PrinceSboxAndOpt"):
-              source = (Path("designs") / (design + ".lo.fir")).read_text()
-              inputs = re.findall(r"^    input (io_\w+) :", source, re.M)
-              outputs = re.findall(r"^    output (io_\w+) :", source, re.M)
-              gates = re.findall(r"^    node (\w+) = (\w+)\(([^)]+)\)", source, re.M)
-              drivers = dict(re.findall(r"^    (io_\w+) <= (\w+)", source, re.M))
-              assert len(inputs) == len(outputs) and set(outputs) == set(drivers)
-              for iterations in (4, 6):
-                  name = design + str(iterations)
-                  lines = ["circuit " + name + " :", "  module " + name + " :",
-                           "    input clock : Clock", "    input reset : UInt<1>"]
-                  lines.extend("    input " + x + " : UInt<1>" for x in inputs)
-                  lines.extend("    output " + x + " : UInt<1>" for x in outputs)
-                  state = inputs.copy()
-                  for index in range(iterations):
-                      values = dict(zip(inputs, state))
-                      for dest, operation, operands in gates:
-                          wires = [values[x.strip()] for x in operands.split(",")]
-                          values[dest] = f"stage{index}_{dest}"
-                          lines.append(f"    node {values[dest]} = {operation}({', '.join(wires)})")
-                      state = [values[drivers[x]] for x in outputs]
-                  lines.extend(f"    {x} <= {v}" for x, v in zip(outputs, state))
-                  (out / (name + ".lo.fir")).write_text("\n".join(lines) + "\n")
-          PY
-          printf 'design\trule\texit_code\tverilog_bytes\n' > "$out/generation.tsv"
-          for fir in "$out"/Keccak*.fir "$out"/Present*.fir "$out"/Prince*.fir; do
-            stem="${fir%.lo.fir}"
+
+          def permutation(rounds):
+              name = f"KeccakP25R{rounds}"
+              lines = [f"circuit {name} :", f"  module {name} :",
+                       "    input clock : Clock", "    input reset : UInt<1>"]
+              for port, sense in (("i", "input"), ("o", "output")):
+                  lines.extend(f"    {sense} io_{port}{i:02d} : UInt<1>" for i in range(25))
+              def gate(op, *operands):
+                  node = f"n{len(lines)}"
+                  lines.append(f"    node {node} = {op}({', '.join(operands)})")
+                  return node
+              def exclusive(a, b):
+                  return gate("xor", a, b)
+              state = {(x, y): f"io_i{x+5*y:02d}" for x in range(5) for y in range(5)}
+              # Least significant bit of the standard round constants for rounds 0..11.
+              constants = [1,0,0,0,1,1,1,1,0,0,1,0]
+              for rnd in range(12-rounds, 12):
+                  c = [reduce(exclusive, (state[x,y] for y in range(5))) for x in range(5)]
+                  d = [exclusive(c[(x-1)%5], c[(x+1)%5]) for x in range(5)]
+                  # A rotation on a one-bit lane is the identity.
+                  b = {(y,(2*x+3*y)%5): exclusive(state[x,y],d[x]) for x,y in state}
+                  state = {(x,y): exclusive(b[x,y], gate("and",gate("not",b[(x+1)%5,y]),b[(x+2)%5,y]))
+                           for x,y in state}
+                  if constants[rnd]:
+                      state[0,0] = gate("not",state[0,0])
+              lines.extend(f"    io_o{x+5*y:02d} <= {state[x,y]}" for x,y in state)
+              return name, "\n".join(lines)+"\n"
+
+
+          if __name__ == "__main__":
+              for rounds in (2,12):
+                  name,source = permutation(rounds)
+                  (Path(sys.argv[1])/(name+".lo.fir")).write_text(source)
+          REFERENCE_INPUTS
+          mv "$out/KeccakP25R2.lo.fir" "$out/quick/"
+          mv "$out/KeccakP25R12.lo.fir" "$out/full/"
+          cat > "$out/compile-one-set" <<'COMPILE'
+          set -euo pipefail
+          ulimit -c 0
+          ulimit -s 131072
+          ulimit -v 6291456
+          cd "$1"
+          printf 'design\trule\texit_code\tverilog_bytes\n' > generation.tsv
+          for file in *.lo.fir; do
+            stem="${file%.lo.fir}"
             for rule in std sni; do
-              echo "Compiling ${stem##*/} ($rule)"
-              status=0
               rtl="${stem}_${rule}.v"
-              log="${stem}_${rule}.log"
-              ./build/saireda -i="$fir" --firrtl-to-secfir --insert-combinatorial-logic-hierarchy --xag-transformation --set-share-attribute --insert-gadgets='masking=doubleSni' --flatten-combinatorial-logic-hierarchy --distribute-randomness="order=2 activeOrder=0 rule=$rule uniqueRand=non" --insert-gadget-logic='order=2 activeOrder=0' --pass-statistics -o="$rtl" >"$log" 2>&1 || status=$?
-              bytes=0
-              if [[ -f "$rtl" ]]; then bytes=$(stat -c%s "$rtl"); fi
-              printf '%s\t%s\t%d\t%d\n' "${stem##*/}" "$rule" "$status" "$bytes" | tee -a "$out/generation.tsv"
-              if [[ "$status" -ne 0 || "$bytes" -eq 0 ]]; then tail -c 1000 "$log"; fi
+              echo "Compiling $stem with $rule"
+              status=0
+              timeout -k 10s 140s "$SAIREDA_COMPILER" -i="$file" --firrtl-to-secfir --insert-combinatorial-logic-hierarchy --xag-transformation --set-share-attribute --insert-gadgets='masking=doubleSni' --flatten-combinatorial-logic-hierarchy --distribute-randomness="order=2 activeOrder=0 rule=$rule uniqueRand=non" --insert-gadget-logic='order=2 activeOrder=0' --pass-statistics -o="$rtl" > "${stem}_${rule}.log" 2>&1 || status=$?
+              size=0
+              if [[ -f "$rtl" ]]; then size=$(stat -c%s "$rtl"); fi
+              printf '%s\t%s\t%d\t%d\n' "$stem" "$rule" "$status" "$size" | tee -a generation.tsv
             done
           done
-          cd "$out"
           shopt -s nullglob
-          sha256sum *.v *.fir generation.tsv > SHA256SUMS
+          sha256sum *.v *.lo.fir generation.tsv > SHA256SUMS
           sha256sum -c SHA256SUMS
-      - name: Archive generated Verilog and allocation records
+          COMPILE
+      - name: Generate small reference netlists
+        shell: bash
+        run: bash "$BENCH_OUT/compile-one-set" "$BENCH_OUT/quick"
+      - name: Archive small reference netlists
         uses: actions/upload-artifact@v4
         with:
-          name: saireda-unrolled-reference
-          path: ${{ steps.gen.outputs.out }}
-          if-no-files-found: error
+          name: whole-reference-small
+          path: ${{ steps.init.outputs.out }}/quick
+      - name: Generate complete small-width permutation
+        shell: bash
+        run: bash "$BENCH_OUT/compile-one-set" "$BENCH_OUT/full"
+      - name: Archive complete permutation
+        uses: actions/upload-artifact@v4
+        with:
+          name: whole-reference-full
+          path: ${{ steps.init.outputs.out }}/full
