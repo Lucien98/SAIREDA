@@ -1,0 +1,69 @@
+name: DoubleSNI four AND reproduction
+on:
+  push:
+    branches: [research/doublesni-four-and]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  reproduce:
+    runs-on: [self-hosted, Linux, X64, oldserver]
+    timeout-minutes: 40
+    steps:
+      - name: Generate fresh and optimized toy designs with the historical compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = oldserver
+          deps="$HOME/.cache/saireda/historical-688bd0d-z3-4.8.11"
+          export LD_LIBRARY_PATH="$deps/z3-install/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          test "$(git -C "$deps/circt" rev-parse HEAD)" = 688bd0d6f39f20367a305317ca5891dddc301c8f
+          test "$(git -C "$deps/circt/llvm" rev-parse HEAD)" = 2e36e0dad52b07f0e856f939d530d47bbe8a74ac
+          test "$(git -C "$deps/z3" rev-parse HEAD)" = "$(git -C "$deps/z3" rev-parse 'refs/tags/z3-4.8.11^{commit}')"
+          pin=0f5f3da815e57b1841fa5798dbce93d11acecd56
+          src="$RUNNER_TEMP/saireda-src-46151983518-1"
+          if [[ ! -x "$src/build/saireda" ]]; then
+            src="$deps/four-and-source-$pin"
+            mkdir -p "$src"
+            git -C "$GITHUB_WORKSPACE" cat-file -e "$pin^{commit}"
+            git -C "$GITHUB_WORKSPACE" archive "$pin" | tar -xf - -C "$src"
+            cd "$src"
+            sed -i "s|\[PATH_CIRCT\]|$deps/circt|g; s|\[PATH_Z3\]|$deps/z3-install|g" CMakeLists.txt
+            cmake -S . -B build -DLLVM_DIR="$deps/circt/llvm/build/lib/cmake/llvm" -DMLIR_DIR="$deps/circt/llvm/build/lib/cmake/mlir"
+            cmake --build build --parallel 2
+          fi
+          test -x "$src/build/saireda"
+          sha256sum "$src/build/saireda"
+          out="$deps/results/four-and-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mkdir -p "$out"
+          cat > "$out/four_and.lo.fir" <<'FIR'
+          circuit FourAnd :
+            module FourAnd :
+              input clock : Clock
+              input reset : UInt<1>
+              input x : UInt<1>
+              input y1 : UInt<1>
+              input y2 : UInt<1>
+              input y3 : UInt<1>
+              output f : UInt<1>
+              node a = and(y1, x)
+              node b = and(y2, a)
+              node c = and(y3, b)
+              node n = not(c)
+              node d = and(x, n)
+              f <= d
+          FIR
+          cd "$src"
+          for rule in std sni; do
+            if ! ./build/saireda -i="$out/four_and.lo.fir" --firrtl-to-secfir --insert-combinatorial-logic-hierarchy --xag-transformation --set-share-attribute --insert-gadgets='masking=doubleSni' --flatten-combinatorial-logic-hierarchy --distribute-randomness="order=2 activeOrder=0 rule=$rule uniqueRand=non" --insert-gadget-logic='order=2 activeOrder=0' --print-ir-after=distribute-randomness --pass-statistics -o="$out/four_and_$rule.v" >"$out/four_and_$rule.log" 2>&1; then
+              cat "$out/four_and_$rule.log"
+              exit 1
+            fi
+            test -s "$out/four_and_$rule.v"
+            echo "===== $rule allocation and diagnostics ====="
+            cat "$out/four_and_$rule.log"
+            echo "===== $rule generated Verilog ====="
+            cat "$out/four_and_$rule.v"
+          done
+          echo "Outputs retained at $out"
+          sha256sum "$out"/*
