@@ -1,0 +1,75 @@
+name: Generate unrolled reference netlists
+on:
+  push:
+    branches: [research/saireda-composition-audit]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  generate:
+    runs-on: [self-hosted, Linux, X64, oldserver]
+    timeout-minutes: 20
+    steps:
+      - name: Compile reference functions with the released DoubleSNI implementation
+        id: gen
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = oldserver
+          deps="$HOME/.cache/saireda/historical-688bd0d-z3-4.8.11"
+          src="$deps/four-and-source-0f5f3da815e57b1841fa5798dbce93d11acecd56"
+          cd "$src"
+          echo '066caf77c7b3fd815b5bec86ef7bf5b349d8243ca95537d96a984a83563379e6  build/saireda' | sha256sum -c -
+          export LD_LIBRARY_PATH="$deps/z3-install/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          out="$deps/results/reference-iterations-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mkdir -p "$out"
+          echo "out=$out" >> "$GITHUB_OUTPUT"
+          python3 - "$out" <<'PY'
+          import re
+          import shutil
+          import sys
+          from pathlib import Path
+
+          out = Path(sys.argv[1])
+          for design in ("KeccakChi", "PresentSboxAndOpt", "PrinceSboxAndOpt"):
+              source = (Path("designs") / (design + ".lo.fir")).read_text()
+              inputs = re.findall(r"^    input (io_\w+) :", source, re.M)
+              outputs = re.findall(r"^    output (io_\w+) :", source, re.M)
+              gates = re.findall(r"^    node (\w+) = (\w+)\(([^)]+)\)", source, re.M)
+              drivers = dict(re.findall(r"^    (io_\w+) <= (\w+)", source, re.M))
+              assert len(inputs) == len(outputs) and set(outputs) == set(drivers)
+              for iterations in (2, 3):
+                  name = design + str(iterations)
+                  lines = ["circuit " + name + " :", "  module " + name + " :",
+                           "    input clock : Clock", "    input reset : UInt<1>"]
+                  lines.extend("    input " + x + " : UInt<1>" for x in inputs)
+                  lines.extend("    output " + x + " : UInt<1>" for x in outputs)
+                  state = inputs.copy()
+                  for index in range(iterations):
+                      values = dict(zip(inputs, state))
+                      for dest, operation, operands in gates:
+                          wires = [values[x.strip()] for x in operands.split(",")]
+                          values[dest] = f"stage{index}_{dest}"
+                          lines.append(f"    node {values[dest]} = {operation}({', '.join(wires)})")
+                      state = [values[drivers[x]] for x in outputs]
+                  lines.extend(f"    {x} <= {v}" for x, v in zip(outputs, state))
+                  (out / (name + ".lo.fir")).write_text("\n".join(lines) + "\n")
+          for design in ("AesSboxOpt", "AesSboxCanright"):
+              shutil.copyfile(Path("designs") / (design + ".lo.fir"), out / (design + ".lo.fir"))
+          PY
+          for fir in "$out"/*.lo.fir; do
+            stem="${fir%.lo.fir}"
+            for rule in std sni; do
+              ./build/saireda -i="$fir" --firrtl-to-secfir --insert-combinatorial-logic-hierarchy --xag-transformation --set-share-attribute --insert-gadgets='masking=doubleSni' --flatten-combinatorial-logic-hierarchy --distribute-randomness="order=2 activeOrder=0 rule=$rule uniqueRand=non" --insert-gadget-logic='order=2 activeOrder=0' --pass-statistics --print-ir-after=distribute-randomness -o="${stem}_${rule}.v" >"${stem}_${rule}.log" 2>&1
+              test -s "${stem}_${rule}.v"
+            done
+          done
+          cd "$out"
+          sha256sum *.v *.fir > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - name: Archive generated Verilog and allocation records
+        uses: actions/upload-artifact@v4
+        with:
+          name: saireda-unrolled-reference
+          path: ${{ steps.gen.outputs.out }}
+          if-no-files-found: error
