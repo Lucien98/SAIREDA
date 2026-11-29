@@ -1,4 +1,4 @@
-name: Compile complete reference ciphers
+name: Compile published Bristol arithmetic circuits
 on:
   push:
     branches: [research/saireda-composition-audit]
@@ -10,6 +10,19 @@ jobs:
     runs-on: [self-hosted, Linux, X64, oldserver]
     timeout-minutes: 23
     steps:
+      - name: Read pinned public arithmetic benchmarks
+        uses: actions/checkout@v4
+        with:
+          repository: mkskeller/bristol-fashion
+          ref: 1603ed6aa12348c2ef15ed8395b9b96e4c558b7f
+          persist-credentials: false
+          path: bristol
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /adder64.txt
+            /sub64.txt
+            /neg64.txt
+            /zero_equal.txt
       - name: Prepare reference inputs
         id: init
         shell: bash
@@ -25,64 +38,50 @@ jobs:
           echo "BENCH_OUT=$out" >> "$GITHUB_ENV"
           echo "SAIREDA_COMPILER=$src/build/saireda" >> "$GITHUB_ENV"
           echo "LD_LIBRARY_PATH=$deps/z3-install/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
-          cp designs/AesFullBoyar.lo.fir "$out/full/"
-          python3 - designs/PresentSboxAndOpt.lo.fir "$out/quick/Present80.lo.fir" <<'REFERENCE_INPUT'
-          """Unmasked full PRESENT-80 with the published SAIREDA S-box and registered rounds."""
-          import re
-          import sys
+          (cd "$GITHUB_WORKSPACE/bristol" && sha256sum -c -) <<'REFERENCE_HASHES'
+          2af215910deb16674a9c0c9fc08b70dc27a210c3eb678dd9419d98e9154dd5e3  adder64.txt
+          101ddefa1df1d6557684de24bf6599d4a578dc53eeba18554d0715f7d7c0f625  sub64.txt
+          78065cfc35998e1e5f4cbd6be4093cae2b68f0c825958f2313ba7eed7e124c8a  neg64.txt
+          e942f8054c30b3bc8396383a838404c1597d80f5d1ba2d2e28cb212eda4d239f  zero_equal.txt
+          REFERENCE_HASHES
+          python3 - "$GITHUB_WORKSPACE/bristol" "$out/quick" <<'REFERENCE_INPUT'
+          """Translate a published scalar Bristol circuit, preserving every gate and its operand order."""
           from pathlib import Path
+          import sys
 
 
-          def emit(sbox_path):
-              module="Present80"
-              lines=[f"circuit {module} :",f"  module {module} :","    input clock : Clock",
-                     "    input reset : UInt<1>"]
-              # Conventional least-significant bit first. The upstream S-box uses the
-              # reverse port ordering on both its inputs and its outputs.
-              inputs=[f"io_i{j:03d}" for j in range(144)]
-              outputs=[f"io_o{j:03d}" for j in range(64)]
-              lines += [f"    input {v} : UInt<1>" for v in inputs]
-              lines += [f"    output {v} : UInt<1>" for v in outputs]
-              src=sbox_path.read_text()
-              nodes=re.findall(r"^    node (\w+) = (\w+)\(([^)]+)\)",src,re.M)
-              drivers=dict(re.findall(r"^    (io_o\d) <= (\w+)",src,re.M))
-              def gate(op,*args):
-                  dest=f"n{len(lines)}"
-                  lines.append(f"    node {dest} = {op}({', '.join(args)})")
-                  return dest
-              def sbox(bits):
-                  env={f"io_i{3-j}":x for j,x in enumerate(bits)}
-                  for dest,op,args in nodes:
-                      env[dest]=gate(op,*(env[x.strip()] for x in args.split(',')))
-                  return [env[drivers[f"io_o{3-j}"]] for j in range(4)]
-              def registered(bits):
-                  result=[]
-                  for v in bits:
-                      reg=f"q{len(lines)}"
-                      lines.extend([f"    reg {reg} : UInt<1>, clock",f"    {reg} <= {v}"])
-                      result.append(reg)
-                  return result
-              state,key=inputs[:64],inputs[64:]
-              for rnd in range(1,32):
-                  keyed=[gate("xor",v,key[i+16]) for i,v in enumerate(state)]
-                  boxes=sum((sbox(keyed[i:i+4]) for i in range(0,64,4)),[])
-                  permuted=[None]*64
-                  for i,v in enumerate(boxes):
-                      permuted[(16*i)%63 if i<63 else 63]=v
-                  key=key[-61:]+key[:-61]
-                  key[76:]=sbox(key[76:])
-                  for i in range(5):
-                      if rnd>>i&1: key[15+i]=gate("not",key[15+i])
-                  state=registered(permuted)
-                  key=registered(key)
-              for i,v in enumerate(state):
-                  value=gate("xor",v,key[i+16])
-                  lines.append(f"    {outputs[i]} <= {value}")
+          def translate(src):
+              rows=[l.split() for l in src.read_text().splitlines() if l.strip()]
+              gates,wires=map(int,rows[0])
+              ni=tuple(map(int,rows[1])); no=tuple(map(int,rows[2]))
+              assert ni[0]==len(ni)-1 and no[0]==len(no)-1 and gates==len(rows)-3
+              nin,nout=sum(ni[1:]),sum(no[1:])
+              mod=src.stem
+              lines=[f"circuit {mod} :",f"  module {mod} :","    input clock : Clock","    input reset : UInt<1>"]
+              input_wires=[f"io_i{j:03d}" for j in range(nin)]
+              output_wires=[f"io_o{j:03d}" for j in range(nout)]
+              lines += [f"    input {v} : UInt<1>" for v in input_wires]
+              lines += [f"    output {v} : UInt<1>" for v in output_wires]
+              names=dict(enumerate(input_wires))
+              for row in rows[3:]:
+                  na,nb=map(int,row[:2])
+                  assert nb==1 and len(row)==na+4
+                  out=int(row[-2]); args=[names[int(n)] for n in row[2:-2]]
+                  assert out not in names
+                  if row[-1]=="EQW": names[out]=args[0];continue
+                  op={"AND":"and","XOR":"xor","INV":"not"}[row[-1]]
+                  name=f"g{out}"
+                  lines.append(f"    node {name} = {op}({', '.join(args)})")
+                  names[out]=name
+              assert len(names)==wires
+              lines.extend(f"    {out} <= {names[wires-nout+j]}" for j,out in enumerate(output_wires))
               return "\n".join(lines)+"\n"
 
 
           if __name__=="__main__":
-              Path(sys.argv[2]).write_text(emit(Path(sys.argv[1])))
+              srcdir,dest=map(Path,sys.argv[1:])
+              for name in ("adder64","sub64","neg64","zero_equal"):
+                  (dest/(name+".lo.fir")).write_text(translate(srcdir/(name+".txt")))
           REFERENCE_INPUT
           cat > "$out/compile-one-set" <<'COMPILE'
           set -euo pipefail
@@ -97,7 +96,7 @@ jobs:
               rtl="${stem}_${rule}.v"
               echo "Compiling $stem with $rule"
               status=0
-              timeout -k 10s 180s "$SAIREDA_COMPILER" -i="$file" --firrtl-to-secfir --insert-combinatorial-logic-hierarchy --xag-transformation --set-share-attribute --insert-gadgets='masking=doubleSni' --flatten-combinatorial-logic-hierarchy --distribute-randomness="order=2 activeOrder=0 rule=$rule uniqueRand=non" --insert-gadget-logic='order=2 activeOrder=0' --pass-statistics -o="$rtl" > "${stem}_${rule}.log" 2>&1 || status=$?
+              timeout -k 10s 140s "$SAIREDA_COMPILER" -i="$file" --firrtl-to-secfir --insert-combinatorial-logic-hierarchy --xag-transformation --set-share-attribute --insert-gadgets='masking=doubleSni' --flatten-combinatorial-logic-hierarchy --distribute-randomness="order=2 activeOrder=0 rule=$rule uniqueRand=non" --insert-gadget-logic='order=2 activeOrder=0' --pass-statistics -o="$rtl" > "${stem}_${rule}.log" 2>&1 || status=$?
               size=0
               if [[ -f "$rtl" ]]; then size=$(stat -c%s "$rtl"); fi
               printf '%s\t%s\t%d\t%d\n' "$stem" "$rule" "$status" "$size" | tee -a generation.tsv
@@ -107,19 +106,11 @@ jobs:
           sha256sum *.v *.lo.fir generation.tsv > SHA256SUMS
           sha256sum -c SHA256SUMS
           COMPILE
-      - name: Generate PRESENT-80 netlists
+      - name: Generate Bristol arithmetic netlists
         shell: bash
         run: bash "$BENCH_OUT/compile-one-set" "$BENCH_OUT/quick"
-      - name: Archive PRESENT-80 netlists
+      - name: Archive Bristol arithmetic netlists
         uses: actions/upload-artifact@v4
         with:
-          name: whole-present80
+          name: whole-bristol-arithmetic
           path: ${{ steps.init.outputs.out }}/quick
-      - name: Generate bundled AES netlists
-        shell: bash
-        run: bash "$BENCH_OUT/compile-one-set" "$BENCH_OUT/full"
-      - name: Archive bundled AES netlists
-        uses: actions/upload-artifact@v4
-        with:
-          name: whole-bundled-aes
-          path: ${{ steps.init.outputs.out }}/full
