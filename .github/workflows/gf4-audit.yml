@@ -46,7 +46,7 @@ jobs:
           FIRRTL
           echo "OUT=$out" >> "$GITHUB_ENV"
           echo "SAIREDA=$src/build/saireda" >> "$GITHUB_ENV"
-          echo "LD_LIBRARY_PATH=$deps/z3-install/lib\${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$deps/z3-install/lib" >> "$GITHUB_ENV"
       - name: Compile standard and optimized second-order DoubleSNI
         shell: bash
         run: |
