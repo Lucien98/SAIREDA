@@ -2,6 +2,90 @@
 
 The unmodified SAIREDA compiler emitted a 64-bit negation circuit with an input-dependent single-probe observation when the mask ports are held constant for one evaluation. The paper also contains a probe-counting error in the proof of Theorem 3. These findings concern different gadget configurations. The security of the 2,169-bit AES allocation remains unresolved.
 
+## Exact GF(4) equations from ePrint 2026/161
+
+A small algebraic instance is available directly from Eq. (1) of [ePrint 2026/161](https://eprint.iacr.org/2026/161). For the field multiplication
+[
+M((a,b),(c,d))=(x,y)
+]
+over \(\mathbb F_2^2\), with \(a,c,x\) the least significant coordinates, the unmasked equations are
+[
+x=ad+bc+bd,\qquad y=ac+bc+ad.
+]
+Thus the source circuit needs only the four distinct Boolean products \(ad,bc,bd,ac\). The paper gives the following first-order DOM expansion:
+[
+\begin{aligned}
+x'_0&=a_0d_0+b_0c_0+b_0d_0,\\
+x'_1&=a_0d_1+b_0c_1+b_0d_1+r_0,\\
+x'_2&=a_1d_0+b_1c_0+b_1d_0+r_0,\\
+x'_3&=a_1d_1+b_1c_1+b_1d_1,\\
+x_0&=x'_0+x'_1,\qquad x_1=x'_2+x'_3,
+\end{aligned}
+]
+and
+[
+\begin{aligned}
+y'_0&=a_0c_0+b_0c_0+a_0d_0,\\
+y'_1&=a_0c_1+b_0c_1+a_0d_1+r_1,\\
+y'_2&=a_1c_0+b_1c_0+a_1d_0+r_1,\\
+y'_3&=a_1c_1+b_1c_1+a_1d_1,\\
+y_0&=y'_0+y'_1,\qquad y_1=y'_2+y'_3.
+\end{aligned}
+]
+
+The paper states that if \(x\) and \(y\) are combined by a following nonlinear operation without first registering the compressed output shares, a probe on a cross-domain product can expose a set containing \(\{x'_0,y'_3\}\). For this pair the dependence can be written exactly, rather than only described qualitatively. Let
+[
+X=x'_0=a_0d_0+b_0c_0+b_0d_0,\qquad
+Y=y'_3=a_1c_1+b_1c_1+a_1d_1,
+]
+where \(a_1=a+a_0\), \(b_1=b+b_0\), \(c_1=c+c_0\), and \(d_1=d+d_0\), and \(a_0,b_0,c_0,d_0\) are independent uniform bits. Then, in outcome order \((00,01,10,11)\),
+[
+\Pr[(X,Y)=\cdot]=
+\begin{cases}
+(7,3,3,3)/16,&ac+bd=0,\\
+(5,5,5,1)/16,&ac+bd=1.
+\end{cases}
+]
+In particular,
+[
+\Pr[X=1,Y=1]=
+\begin{cases}
+3/16,&ac+bd=0,\\
+1/16,&ac+bd=1,
+\end{cases}
+]
+so the two laws have total variation distance \(1/4\). Equivalently,
+[
+\mathbb E[(-1)^{X+Y}]=\frac{(-1)^{ac+bd}}{4}.
+]
+This identity follows by expanding
+[
+X+Y=(ac+bc+ad)
+ +(a_0c_0+a_0(c+d)+c_0(a+b))
+ +(b_0d_0+b_0c+d_0a)
+]
+and using
+[
+\mathbb E_{u,v}[(-1)^{uv+\alpha u+\beta v}]
+=\frac{(-1)^{\alpha\beta}}2.
+]
+The exhaustive 16-mask check is in [`check_gf4_2026_161.py`](check_gf4_2026_161.py).
+
+To test the same algebraic structure through SAIREDA rather than a hand-written masked circuit, we supplied
+[
+x=ad+bc+bd,\qquad y=ac+bc+ad,\qquad z=xy
+]
+as a five-AND FIRRTL circuit. The unmodified historical compiler generated second-order DoubleSNI RTL in [run 46362981881](https://github.com/Lucien98/SAIREDA/actions/runs/46362981881). It inserted five multiplication gadgets and five refresh gadgets. The standard allocation used 30 random inputs; strict SNI allocation used 21, with five clusters and a largest cluster of four gadgets. The emitted files have SHA-256
+[
+\texttt{GF4MulThenAnd\_std.v}:\ 
+\texttt{759889f47b9639c0de0df133994c6071d77a2264540a17dd7d7953ceb853dd89},
+]
+[
+\texttt{GF4MulThenAnd\_sni.v}:\ 
+\texttt{910c59d1d883fbd40106ef31c3f823733d5d9493362566046b75105603182bb9}.
+]
+This is a direct SAIREDA reproduction of the exact GF(4) composition, but the first-order DOM law above is not automatically a counterexample to the generated second-order circuit: SAIREDA changes the sharing order and inserts refresh gadgets. Therefore the two claims are kept separate below.
+
 ## A counterexample in generated Verilog
 
 The input to one compiler invocation was the public Bristol Fashion `neg64` circuit translated gate for gate to FIRRTL. SAIREDA inserted 62 DOM multipliers and 62 refresh gadgets with second-order DoubleSNI masking. The optimized run used strict clustering with `rule=sni` and `uniqueRand=non`. [Compiler run](https://github.com/Lucien98/SAIREDA/actions/runs/46261224566) · [Bristol Fashion benchmarks](https://nigelsmart.github.io/MPC-Circuits/)
