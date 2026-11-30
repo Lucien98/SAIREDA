@@ -66,19 +66,19 @@ jobs:
               --distribute-randomness="order=2 activeOrder=0 rule=$rule uniqueRand=non" \
               --insert-gadget-logic='order=2 activeOrder=0' \
               --pass-statistics \
-              -o="GF4MulThenAnd_\${rule}.v" \
-              > "GF4MulThenAnd_\${rule}.log" 2>&1
+              -o="GF4MulThenAnd_${rule}.v" \
+              > "GF4MulThenAnd_${rule}.log" 2>&1
             status=$?
             set -e
             echo "exit=$status"
             test "$status" -eq 0
-            test -s "GF4MulThenAnd_\${rule}.v"
+            test -s "GF4MulThenAnd_${rule}.v"
             echo "all input declarations:"
-            grep -E '^[[:space:]]*input ' "GF4MulThenAnd_\${rule}.v" || true
+            grep -E '^[[:space:]]*input ' "GF4MulThenAnd_${rule}.v" || true
             echo "register count:"
-            grep -Ec '(^|[[:space:]])reg([[:space:]]|$)' "GF4MulThenAnd_\${rule}.v" || true
+            grep -Ec '(^|[[:space:]])reg([[:space:]]|$)' "GF4MulThenAnd_${rule}.v" || true
             echo "sha256:"
-            sha256sum "GF4MulThenAnd_\${rule}.v" "GF4MulThenAnd_\${rule}.log"
+            sha256sum "GF4MulThenAnd_${rule}.v" "GF4MulThenAnd_${rule}.log"
           done
       - name: Show optimized RTL
         shell: bash
