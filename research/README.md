@@ -84,7 +84,15 @@ as a five-AND FIRRTL circuit. The unmodified historical compiler generated secon
 \texttt{GF4MulThenAnd\_sni.v}:\ 
 \texttt{910c59d1d883fbd40106ef31c3f823733d5d9493362566046b75105603182bb9}.
 ]
-This is a direct SAIREDA reproduction of the exact GF(4) composition, but the first-order DOM law above is not automatically a counterexample to the generated second-order circuit: SAIREDA changes the sharing order and inserts refresh gadgets. Therefore the two claims are kept separate below.
+This is a direct SAIREDA reproduction of the exact GF(4) composition, but the first-order DOM law above is not automatically a counterexample to the generated second-order circuit: SAIREDA changes the sharing order and inserts refresh gadgets.
+
+We therefore checked the generated strict-SNI RTL directly under the same settled, fixed-random-port schedule used for the generated-Verilog analysis below. The circuit has 60 registers. For each register input, take the maximal glitch-extended observation consisting of the stable primary inputs and preceding register outputs in its combinational fan-in. A probe on an internal wire of that cone reveals no more than this maximal observation. We compared the exact distributions of all 60 single maximal observations and all \(\binom{60}{2}=1770\) unions of two maximal observations, for all 16 values of \((a,b,c,d)\). A reduced ordered Boolean decision diagram calculation found every distribution identical across all 16 secret values. The same symbolic calculation proves that
+[
+z_0+z_1+z_2=(ad+bc+bd)(ac+bc+ad)
+]
+for every one of the \(2^{29}\) assignments to the eight independent sharing bits and 21 random inputs, for each secret.
+
+**Conclusion for this instance:** the exact GF(4) construction is a useful small validation case, but it is **not** a SAIREDA counterexample under this schedule and observation model. The first-order failure from ePrint 2026/161 and the generated second-order SAIREDA circuit must not be conflated. A counterexample to SAIREDA must therefore exploit a different composition or a different permitted clock/randomness schedule.
 
 ## A counterexample in generated Verilog
 
