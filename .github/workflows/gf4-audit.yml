@@ -1,0 +1,96 @@
+name: Audit exact GF4 composition
+on:
+  push:
+    branches: [research/counterexample]
+    paths:
+      - '.github/workflows/gf4-audit.yml'
+      - 'research/gf4/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  gf4:
+    runs-on: [self-hosted, Linux, X64, oldserver]
+    timeout-minutes: 20
+    steps:
+      - name: Prepare exact GF4 source from ePrint 2026/161
+        shell: bash
+        run: |
+          set -euo pipefail
+          deps="$HOME/.cache/saireda/historical-688bd0d-z3-4.8.11"
+          src="$deps/four-and-source-0f5f3da815e57b1841fa5798dbce93d11acecd56"
+          echo '066caf77c7b3fd815b5bec86ef7bf5b349d8243ca95537d96a984a83563379e6  '"$src"'/build/saireda' | sha256sum -c -
+          out="$RUNNER_TEMP/gf4-audit-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mkdir -p "$out"
+          cat > "$out/GF4MulThenAnd.lo.fir" <<'FIRRTL'
+          circuit GF4MulThenAnd :
+            module GF4MulThenAnd :
+              input clock : Clock
+              input reset : UInt<1>
+              input a : UInt<1>
+              input b : UInt<1>
+              input c : UInt<1>
+              input d : UInt<1>
+              output z : UInt<1>
+
+              node ad = and(a, d)
+              node bc = and(b, c)
+              node bd = and(b, d)
+              node ac = and(a, c)
+              node x01 = xor(ad, bc)
+              node x = xor(x01, bd)
+              node y01 = xor(ac, bc)
+              node y = xor(y01, ad)
+              node z0 = and(x, y)
+              z <= z0
+          FIRRTL
+          echo "OUT=$out" >> "$GITHUB_ENV"
+          echo "SAIREDA=$src/build/saireda" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$deps/z3-install/lib\${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+      - name: Compile standard and optimized second-order DoubleSNI
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$OUT"
+          for rule in std sni; do
+            echo "===== rule=$rule ====="
+            set +e
+            timeout -k 10s 180s "$SAIREDA" \
+              -i=GF4MulThenAnd.lo.fir \
+              --firrtl-to-secfir \
+              --insert-combinatorial-logic-hierarchy \
+              --xag-transformation \
+              --set-share-attribute \
+              --insert-gadgets='masking=doubleSni' \
+              --flatten-combinatorial-logic-hierarchy \
+              --distribute-randomness="order=2 activeOrder=0 rule=$rule uniqueRand=non" \
+              --insert-gadget-logic='order=2 activeOrder=0' \
+              --pass-statistics \
+              -o="GF4MulThenAnd_\${rule}.v" \
+              > "GF4MulThenAnd_\${rule}.log" 2>&1
+            status=$?
+            set -e
+            echo "exit=$status"
+            test "$status" -eq 0
+            test -s "GF4MulThenAnd_\${rule}.v"
+            echo "all input declarations:"
+            grep -E '^[[:space:]]*input ' "GF4MulThenAnd_\${rule}.v" || true
+            echo "register count:"
+            grep -Ec '(^|[[:space:]])reg([[:space:]]|$)' "GF4MulThenAnd_\${rule}.v" || true
+            echo "sha256:"
+            sha256sum "GF4MulThenAnd_\${rule}.v" "GF4MulThenAnd_\${rule}.log"
+          done
+      - name: Show optimized RTL
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$OUT"
+          echo '===== optimized Verilog ====='
+          sed -n '1,1200p' GF4MulThenAnd_sni.v
+          echo '===== optimizer log ====='
+          sed -n '1,800p' GF4MulThenAnd_sni.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gf4-saireda-audit
+          path: ${{ env.OUT }}
+          if-no-files-found: error
