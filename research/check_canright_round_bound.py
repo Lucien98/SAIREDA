@@ -9,9 +9,17 @@ import sys
 
 def measure(path):
     raw = path.read_bytes()
-    expected = "d9ea5c42698a60ba74b1fdeeffc039e96e23e4aa7a61e6ba46529b7cc148eab2"
-    if sha256(raw).hexdigest() != expected:
-        raise ValueError("Expected the full Canright AES input from upstream f29af69b")
+    digest = sha256(raw).hexdigest()
+    inputs = {
+        "d9ea5c42698a60ba74b1fdeeffc039e96e23e4aa7a61e6ba46529b7cc148eab2": ("full", "original"),
+        "16cf8b09f8389646a463b33bffd679acd46b11eeebce9001ef4eff569a3fcf5c": ("full", "ordered"),
+        "d4192e912530d9e02e816cf53f60e1b5a03d74ae09e8498e85ee00350b3606ad": ("single", "original"),
+        "a55fa0f2448bcf70dd1e853db3db1525d48b05119ba00f3513eab351c7d55437": ("single", "ordered"),
+    }
+    if digest not in inputs:
+        raise ValueError("Expected a pinned Canright input or its verified topological ordering")
+    design, ordering = inputs[digest]
+    print("Canright input:", design, ordering)
     drivers = {}
     boxes = {}
     round_inputs = defaultdict(set)
@@ -31,8 +39,9 @@ def measure(path):
             drivers[name] = (op, (a, b) if b else (a,))
             if op in ("and", "or"):
                 instance = re.match(r"Sbox_canright(?:_(\d+))?_", name)
-                assert instance
-                boxes[name] = int(instance[1] or 0)
+                if design == "full":
+                    assert instance
+                boxes[name] = int(instance[1] or 0) if instance else 0
         else:
             assert re.fullmatch(r"\w+", rhs)
             drivers[name] = ("alias", (rhs,))
@@ -42,8 +51,10 @@ def measure(path):
             state = re.fullmatch(r"state_(\d+)_(\d+)", rhs)
             assert state and int(state[1]) == box // 16
             round_inputs[box].add(int(port[2]))
-    assert Counter(boxes.values()) == {i: 40 for i in range(160)}
-    assert all(round_inputs[i] == set(range(8)) for i in range(160))
+    box_count = 160 if design == "full" else 1
+    assert Counter(boxes.values()) == {i: 40 for i in range(box_count)}
+    if design == "full" and ordering == "original":
+        assert all(round_inputs[i] == set(range(8)) for i in range(160))
 
     @cache
     def sources(name):
@@ -63,7 +74,14 @@ def measure(path):
         left, right = drivers[name][1]
         by_box[box].update(sources(right))
         by_box[box].update(sources(left) | {("refresh", name)})
-    largest = [max(by_box[box].values()) for box in range(160)]
+    if design == "single":
+        counts = sorted(by_box[0][("primary", f"io_i{i}")] for i in range(8))
+        assert counts == [17, 18, 19, 26, 31, 31, 36, 42]
+        print("Gadgets reached by each primary input, sorted:", counts)
+        print("Minimum strict clusters:", max(counts))
+        print("Minimum mask labels in disjoint pools:", 3 * max(counts))
+        return
+    largest = [max(by_box[box].values()) for box in range(box_count)]
     assert Counter(largest) == {42: 160}
 
     # Record which distinct gadgets each upstream value reaches before the next
@@ -132,4 +150,7 @@ def measure(path):
 
 
 if __name__ == "__main__":
-    measure(Path(sys.argv[1]))
+    if len(sys.argv) < 2:
+        raise SystemExit("Usage: python3 check_canright_round_bound.py INPUT.fir [INPUT.fir ...]")
+    for argument in sys.argv[1:]:
+        measure(Path(argument))
