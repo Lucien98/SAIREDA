@@ -66,6 +66,57 @@ def measure(path):
     largest = [max(by_box[box].values()) for box in range(160)]
     assert Counter(largest) == {42: 160}
 
+    # Record which distinct gadgets each upstream value reaches before the next
+    # SNI cut. Definitions 9 and 11(1) make each such set pairwise incompatible.
+    reached = defaultdict(set)
+    forward = defaultdict(list)
+    for name, (_, args) in drivers.items():
+        for pos, arg in enumerate(args):
+            forward[arg].append((name, pos))
+    for name in boxes:
+        a, b = drivers[name][1]
+        for source in sources(a):
+            reached[source].add(("multiply", name))
+        for source in sources(b):
+            reached[source].add(("refresh", name))
+
+    def forward_gadgets(source):
+        # Independent check, starting at the chosen source and walking forward.
+        pending = [source]
+        visited = {source}
+        gadgets = set()
+        while pending:
+            current = pending.pop()
+            for dest, pos in forward[current]:
+                if dest in boxes:
+                    gadgets.add(("multiply" if pos == 0 else "refresh", dest))
+                elif dest not in visited:
+                    visited.add(dest)
+                    pending.append(dest)
+        return gadgets
+
+    selected = set()
+    boundaries = Counter()
+    for (kind, source), group in sorted(reached.items()):
+        if kind != "multiply" or len(group) != 168 or selected & group:
+            continue
+        assert forward_gadgets(source) == group
+        source_round = boxes[source] // 16
+        dest_boxes = Counter(boxes[name] for _, name in group)
+        assert len(dest_boxes) == 4 and set(dest_boxes.values()) == {42}
+        assert all(box // 16 == source_round + 1 for box in dest_boxes)
+        selected.update(group)
+        boundaries[source_round] += 1
+    assert boundaries == {rnd: 4 for rnd in range(9)}
+    assert len(selected) == 36 * 168
+    # For r <= 15 the pair bound gives g/r <= 14/6. For r >= 16,
+    # g <= 36 gives g/r <= 36/16. Thus 3g <= 7r throughout.
+    full_bound = (3 * len(selected) + 6) // 7
+    print("Disjoint common-source groups of 168 gadgets:", sum(boundaries.values()))
+    print("Selected gadgets in the full cipher:", len(selected))
+    print("Whole-cipher minimum under strict rules:", full_bound)
+    assert full_bound == 2592
+
     # In one cluster at most 16 members can come from the selected sets,
     # one per S-box. For r <= 10 use 3g <= r(r-1)/2. For r >= 11 use g <= 16.
     for labels in range(1, 12):
@@ -77,7 +128,7 @@ def measure(path):
     print("S-boxes checked:", len(largest))
     print("Common-source gadget count per S-box:", min(largest))
     print("Minimum distinct mask labels per round under strict assignment:", per_round)
-    print("Minimum labels used in multiple rounds at 2169 total:", cross_round)
+    print("Round-only count at a hypothetical 2169 total (full bound takes precedence):", cross_round)
 
 
 if __name__ == "__main__":
