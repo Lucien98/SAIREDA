@@ -1,0 +1,107 @@
+name: Measure full Canright AES mask allocation
+on:
+  push:
+    branches: [research/canright-clusters]
+    paths: ['.github/workflows/canright-clusters.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  count:
+    runs-on: [self-hosted, Linux, X64, oldserver]
+    timeout-minutes: 24
+    steps:
+      - name: Verify inputs and prepare equivalent gate lists
+        shell: bash
+        run: |
+          set -euo pipefail
+          deps="$HOME/.cache/saireda/historical-688bd0d-z3-4.8.11"
+          src="$deps/four-and-source-0f5f3da815e57b1841fa5798dbce93d11acecd56"
+          cd "$src"
+          echo "066caf77c7b3fd815b5bec86ef7bf5b349d8243ca95537d96a984a83563379e6  build/saireda" | sha256sum -c -
+          echo "d9ea5c42698a60ba74b1fdeeffc039e96e23e4aa7a61e6ba46529b7cc148eab2  designs/AesFullCanright.lo.fir" | sha256sum -c -
+          dir=$(mktemp -d "$RUNNER_TEMP/canright-XXXXXX")
+          cp designs/AesFullCanright.lo.fir "$dir/original.fir"
+          echo "CANRIGHT_DIR=$dir" >> "$GITHUB_ENV"
+          echo "SAIREDA_BIN=$src/build/saireda" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$deps/z3-install/lib" >> "$GITHUB_ENV"
+          cd "$dir"
+          python3 - original.fir ordered.fir <<'PY'
+          """Resolve wire aliases and topologically order scalar FIRRTL operations, retaining operand order."""
+          import re
+          import sys
+          from collections import Counter
+          from functools import cache
+          from pathlib import Path
+          
+          def normalize(source, dest):
+              header, outputs, drivers, primary, tags = [], [], {}, set(), {}
+              for line in source.read_text().splitlines():
+                  stmt = line.partition(" @")[0].strip()
+                  if not stmt:
+                      continue
+                  kind, _, tail = stmt.partition(" ")
+                  if kind in ("module", "circuit", "input", "output"):
+                      header.append(line)
+                      if kind == "input":
+                          primary.add(tail.split()[0])
+                      if kind == "output":
+                          outputs.append(tail.split()[0])
+                      continue
+                  if kind == "wire":
+                      continue
+                  if kind == "node":
+                      name, rhs = tail.split(" = ")
+                  else:
+                      name, rhs = stmt.split(" <= ")
+                  if name in drivers:
+                      raise ValueError("duplicate driver " + name)
+                  gate = re.fullmatch(r"(and|or|not|xor)\((\w+)(?:, (\w+))?\)",rhs)
+                  if gate:
+                      drivers[name] = (gate[1], tuple(v for v in gate.groups()[1:] if v))
+                      if gate[1] in ("and", "or"):
+                          prefix = re.match(r"Sbox_canright(?:_(\d+))?_", name)
+                          if prefix is None:
+                              raise ValueError(name)
+                          tags[name] = int(prefix[1] or 0)
+                  elif re.fullmatch(r"\w+", rhs):
+                      drivers[name] = ("alias",(rhs,))
+                  else:
+                      raise ValueError(rhs)
+              assert Counter(tags.values()) == {i:40 for i in range(160)}
+              result = list(header)
+              @cache
+              def emit(name):
+                  if name in primary:
+                      return name
+                  op, args = drivers[name]
+                  args = [emit(a) for a in args]
+                  if op == "alias":
+                      return args[0]
+                  result.append(f"    node {name} = {op}({', '.join(args)})")
+                  return name
+              for n,(op,_) in drivers.items():
+                  if op != "alias":
+                      emit(n)
+              for out in outputs:
+                  result.append(f"    {out} <= {emit(out)}")
+              dest.write_text("\n".join(result)+"\n")
+              assert len([l for l in result if "node " in l]) == sum(op!="alias" for op,args in drivers.values())
+          if __name__ == "__main__":
+              normalize(Path(sys.argv[1]), Path(sys.argv[2]))
+          PY
+          echo "16cf8b09f8389646a463b33bffd679acd46b11eeebce9001ef4eff569a3fcf5c  ordered.fir" | sha256sum -c -
+      - name: Run unmodified assignment pass on both representations
+        shell: bash
+        run: |
+          set -eu
+          cd "$CANRIGHT_DIR"
+          ulimit -c 0
+          ulimit -s 131072
+          ulimit -v 6291456
+          for representation in original ordered; do
+            rc=0
+            timeout -k 5 540 "$SAIREDA_BIN" -i="$representation.fir" --firrtl-to-secfir --insert-combinatorial-logic-hierarchy --xag-transformation --set-share-attribute --insert-gadgets='masking=doubleSni' --flatten-combinatorial-logic-hierarchy --distribute-randomness='order=2 activeOrder=0 rule=sni uniqueRand=non' --pass-statistics > "$representation.log" 2>&1 || rc=$?
+            echo "$representation exit=$rc"
+            tr '\r' '\n' < "$representation.log" | grep -E 'bits of randomness used | clusters |gadgets in (smallest|largest)|error:|Stack dump|Insert Combinational' | tail -14 || true
+          done
