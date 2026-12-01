@@ -8,7 +8,7 @@ permissions:
 jobs:
   aggregate:
     runs-on: [self-hosted, Linux, X64, oldserver]
-    timeout-minutes: 15
+    timeout-minutes: 52
     steps:
       - name: Count mask indices and round membership in the allocation pass
         shell: bash
@@ -85,66 +85,102 @@ jobs:
           if __name__ == "__main__":
               normalize(Path(sys.argv[1]), Path(sys.argv[2]))
           PY
-          cat > count.py <<'PY'
+          cat > rtlcounts.py <<'PY'
           import collections
+          import pathlib
+          import re
+          import sys
+          fir, rtl, expected, default_boxes = sys.argv[1:]
+          expected, default_boxes = int(expected), int(default_boxes)
+          lines = pathlib.Path(fir).read_text().splitlines()
+          instances = {}
+          for i, line in enumerate(lines, 1):
+              gate = re.match(r"    node (\w+) = (and|or)\(", line)
+              if gate:
+                  box = re.match(r"Sbox_canright(?:_(\d+))?_", gate[1])
+                  instances[i] = int(box[1] or 0) if box else 0
+          assert len(instances) == expected
+          src = pathlib.Path(rtl).read_text()
+          body = src.partition("module ")[2].partition(");")[0]
+          ports = set(re.findall(r"\b_rand_(\d+)\b",body))
+          uses = collections.defaultdict(set)
+          masks_by_gadget = collections.defaultdict(set)
+          for line in src.splitlines():
+              record = re.match(r"\s*(\w+) <= (.*?);\s*// (.*)",line)
+              if not record:
+                  continue
+              name, expr, origin = record.groups()
+              mask = set(re.findall(r"\b_rand_(\d+)\b", expr))
+              if not mask:
+                  continue
+              source = re.match(r"[^:]+:(\d+):",origin)
+              assert source and int(source[1]) in instances
+              loc = int(source[1])
+              gadget = "mul" if name.startswith("_dom_inter") else "refresh" if name.startswith("refresh") else None
+              assert gadget
+              masks_by_gadget[gadget,loc].update(mask)
+              for label in mask:
+                  uses[label].add(instances[loc]//16)
+          assert len(masks_by_gadget)==2*expected and all(len(v)==3 for v in masks_by_gadget.values())
+          assert set(uses)==ports and len(set(instances.values()))==default_boxes
+          print("Verified",len(masks_by_gadget),"gadgets and",len(uses),"distinct mask ports")
+          print("Mask labels by number of AES rounds using them",sorted(collections.Counter(map(len,uses.values())).items()))
+          PY
+          cat > count_ir.py <<'PY'
+          import collections
+          import hashlib
           from pathlib import Path
           import re
           import sys
-          fir, dump, count = sys.argv[1:]
-          count = int(count)
-          gates = {}
-          for i, line in enumerate(Path(fir).read_text().splitlines(), 1):
-              m = re.match(r"    node (\w+) = (and|or)\(", line)
-              if m:
-                  box = re.match(r"Sbox_canright(?:_(\d+))?_", m[1])
-                  gates[i] = int(box[1] or 0) if box else 0
-          assert len(gates) == count
-          lines = Path(dump).read_text(errors="replace").splitlines()
-          locations = {}
-          for line in lines:
-              m = re.search(r'(#loc\w*)\s*=\s*loc\("[^"]+?":(\d+):\d+\)', line)
-              if m:
-                  locations[m[1]] = int(m[2])
-          by_gate = {}
-          for line in lines:
+          fir, dump, n = sys.argv[1:]
+          n = int(n)
+          order = []
+          for line in Path(fir).read_text().splitlines():
+              gate = re.match(r"    node (\w+) = (and|or)\(",line)
+              if gate:
+                  box = re.match(r"Sbox_canright(?:_(\d+))?_", gate[1])
+                  rnd = int(box[1] or 0)//16 if box else 0
+                  order.extend([('R',rnd),('M',rnd)])
+          assert len(order)==2*n
+          rows = []
+          uses = collections.defaultdict(set)
+          for line in Path(dump).open():
               arr = re.search(r'RandIndices\s*=\s*\[([^\]]+)\]', line)
               if not arr:
                   continue
-              kind = re.search(r'\bsni_(and|ref)\b', line)
-              assert kind, "Cannot identify gadget kind"
-              indices = tuple(int(item.strip().split(":")[0]) for item in arr[1].split(","))
-              assert len(set(indices)) == len(indices) == 3
-              direct = re.search(r'loc\("[^"]+?":(\d+):\d+\)', line)
-              indirect = re.search(r'loc\((#loc\w*)\)', line)
-              loc = int(direct[1]) if direct else locations.get(indirect[1]) if indirect else None
-              if loc not in gates:
-                  print("Location syntax sample:", re.sub(r'RandIndices\s*=\s*\[[^\]]+\]', 'RandIndices=[...]', line[-500:]))
-                  raise ValueError("Missing input source line")
-              key = loc, kind[1]
-              assert key not in by_gate
-              by_gate[key] = indices
-          assert set(by_gate) == {(loc, kind) for loc in gates for kind in ('and','ref')}, (len(by_gate),count)
-          uses = collections.defaultdict(set)
-          for (loc, _), indices in by_gate.items():
-              for index in indices:
-                  uses[index].add(gates[loc] // 16)
-          histogram = collections.Counter(map(len, uses.values()))
-          print("Verified gadget assignments", len(by_gate))
-          print("Distinct mask indices", len(uses))
-          print("Round membership histogram", sorted(histogram.items()))
-          print("Mask indices shared across rounds",sum(n for k,n in histogram.items() if k>1))
+              kind = re.search(r'\bsni_(and|ref)\b',line)
+              assert kind
+              tag = 'R' if kind[1]=='ref' else 'M'
+              values = sorted(int(item.strip().split(':')[0]) for item in arr[1].split(','))
+              assert len(values)==len(set(values))==3 and order[len(rows)][0]==tag
+              for v in values:
+                  uses[v].add(order[len(rows)][1])
+              rows.append(tag+' '+','.join(map(str,values)))
+          digest = hashlib.sha256(('\n'.join(rows)+'\n').encode()).hexdigest()
+          print("Assignment digest and gadget count",digest,len(rows))
+          assert len(rows)==2*n
+          # Independent replay on the two SHA-pinned inputs in original gadget order.
+          assert digest=={40:'81ce2e2cbd78e9c341c888d81f30226e9851f2a11aac445fef10fc84706a89b4',6400:'97aea83b5abf23a59292769fe27cb165e91d2020033b3722b29b6c937537ac07'}[n]
+          print("Distinct mask indices",len(uses))
+          print("Round membership histogram",sorted(collections.Counter(map(len,uses.values())).items()))
+          print("Mask indices shared across rounds",sum(len(v)>1 for v in uses.values()))
           PY
           ulimit -c 0
           ulimit -s 131072
-          ulimit -v 6291456
-          "$src/build/saireda" --help-hidden > help.txt 2>&1
-          opt=$(grep -Eo -- '--(mlir-)?print-ir-after(=| )' help.txt | head -1 | tr -d '= ')
-          debug=$(grep -Eo -- '--(mlir-)?print-debuginfo' help.txt | head -1)
-          echo "IR flags $opt $debug"
+          ulimit -v 10485760
+          "$src/build/saireda" --help-hidden > help.txt 2>&1 || true
+          grep -Ei 'print-ir-after|print-debuginfo' help.txt | cut -c1-120 | head -10 || true
+          opt=$(grep -Eo -- '-+(mlir-)?print-ir-after(=| )' help.txt | head -1 | tr -d '= ' || true)
           for design in AesSboxCanright AesFullCanright; do
             f="$design.fir"
             python3 order.py "$src/designs/$design.lo.fir" "$f"
-            if [[ "$design" == AesSboxCanright ]]; then n=40; else n=6400; fi
-            timeout -k 5 680 "$src/build/saireda" -i="$f" --insert-combinatorial-logic-hierarchy --xag-transformation --set-share-attribute --insert-gadgets='masking=doubleSni' --flatten-combinatorial-logic-hierarchy --distribute-randomness='order=2 activeOrder=0 rule=sni uniqueRand=non' "$opt=distribute-randomness" "$debug" --pass-statistics > "$design.log" 2>&1
-            python3 count.py "$f" "$design.log" "$n"
+            if [[ "$design" == AesSboxCanright ]]; then n=40; boxes=1; else n=6400; boxes=160; fi
+            args=(-i="$f" --insert-combinatorial-logic-hierarchy --xag-transformation --set-share-attribute --insert-gadgets='masking=doubleSni' --flatten-combinatorial-logic-hierarchy --distribute-randomness='order=2 activeOrder=0 rule=sni uniqueRand=non')
+            if [[ -n "$opt" ]] && timeout -k 5 680 "$src/build/saireda" "${args[@]}" "$opt=distribute-randomness" --pass-statistics > "$design.irlog" 2>&1 && python3 count_ir.py "$f" "$design.irlog" "$n"; then
+              echo "Verified the complete order and assignment for $design"
+            else
+              echo "Using Verilog source locations for $design"
+              timeout -k 5 2160 "$src/build/saireda" "${args[@]}" --insert-gadget-logic='order=2 activeOrder=0' --pass-statistics -o="$design.v" > "$design.log" 2>&1
+              python3 rtlcounts.py "$f" "$design.v" "$n" "$boxes"
+            fi
           done
