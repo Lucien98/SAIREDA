@@ -1,0 +1,150 @@
+name: Read Canright AES mask assignments from the compiler pass
+on:
+  push:
+    branches: [research/canright-clusters]
+    paths: ['.github/workflows/canright-pass-counts.yml']
+permissions:
+  contents: read
+jobs:
+  aggregate:
+    runs-on: [self-hosted, Linux, X64, oldserver]
+    timeout-minutes: 15
+    steps:
+      - name: Count mask indices and round membership in the allocation pass
+        shell: bash
+        run: |
+          set -euo pipefail
+          deps="$HOME/.cache/saireda/historical-688bd0d-z3-4.8.11"
+          src="$deps/four-and-source-0f5f3da815e57b1841fa5798dbce93d11acecd56"
+          cd "$src"
+          echo "066caf77c7b3fd815b5bec86ef7bf5b349d8243ca95537d96a984a83563379e6  build/saireda" | sha256sum -c -
+          echo "d9ea5c42698a60ba74b1fdeeffc039e96e23e4aa7a61e6ba46529b7cc148eab2  designs/AesFullCanright.lo.fir" | sha256sum -c -
+          echo "d4192e912530d9e02e816cf53f60e1b5a03d74ae09e8498e85ee00350b3606ad  designs/AesSboxCanright.lo.fir" | sha256sum -c -
+          export LD_LIBRARY_PATH="$deps/z3-install/lib"
+          dir=$(mktemp -d "$RUNNER_TEMP/canright-rtl-XXXXXX")
+          cd "$dir"
+          cat > order.py <<'PY'
+          """Resolve wire aliases and topologically order scalar FIRRTL operations, retaining operand order."""
+          import re
+          import sys
+          from collections import Counter
+          from functools import cache
+          from pathlib import Path
+          
+          def normalize(source, dest):
+              header, outputs, drivers, primary, tags = [], [], {}, set(), {}
+              for line in source.read_text().splitlines():
+                  stmt = line.partition(" @")[0].strip()
+                  if not stmt:
+                      continue
+                  kind, _, tail = stmt.partition(" ")
+                  if kind in ("module", "circuit", "input", "output"):
+                      header.append(line)
+                      if kind == "input":
+                          primary.add(tail.split()[0])
+                      if kind == "output":
+                          outputs.append(tail.split()[0])
+                      continue
+                  if kind == "wire":
+                      continue
+                  if kind == "node":
+                      name, rhs = tail.split(" = ")
+                  else:
+                      name, rhs = stmt.split(" <= ")
+                  if name in drivers:
+                      raise ValueError("duplicate driver " + name)
+                  gate = re.fullmatch(r"(and|or|not|xor)\((\w+)(?:, (\w+))?\)",rhs)
+                  if gate:
+                      drivers[name] = (gate[1], tuple(v for v in gate.groups()[1:] if v))
+                      if gate[1] in ("and", "or"):
+                          prefix = re.match(r"Sbox_canright(?:_(\d+))?_", name)
+                          tags[name] = int(prefix[1] or 0) if prefix else 0
+                  elif re.fullmatch(r"\w+", rhs):
+                      drivers[name] = ("alias",(rhs,))
+                  else:
+                      raise ValueError(rhs)
+              assert Counter(tags.values()) in ({i:40 for i in range(160)}, {0:40})
+              result = list(header)
+              @cache
+              def emit(name):
+                  if name in primary:
+                      return name
+                  op, args = drivers[name]
+                  args = [emit(a) for a in args]
+                  if op == "alias":
+                      return args[0]
+                  result.append(f"    node {name} = {op}({', '.join(args)})")
+                  return name
+              for n,(op,_) in drivers.items():
+                  if op != "alias":
+                      emit(n)
+              for out in outputs:
+                  result.append(f"    {out} <= {emit(out)}")
+              dest.write_text("\n".join(result)+"\n")
+              assert len([l for l in result if "node " in l]) == sum(op!="alias" for op,args in drivers.values())
+          if __name__ == "__main__":
+              normalize(Path(sys.argv[1]), Path(sys.argv[2]))
+          PY
+          cat > count.py <<'PY'
+          import collections
+          from pathlib import Path
+          import re
+          import sys
+          fir, dump, count = sys.argv[1:]
+          count = int(count)
+          gates = {}
+          for i, line in enumerate(Path(fir).read_text().splitlines(), 1):
+              m = re.match(r"    node (\w+) = (and|or)\(", line)
+              if m:
+                  box = re.match(r"Sbox_canright(?:_(\d+))?_", m[1])
+                  gates[i] = int(box[1] or 0) if box else 0
+          assert len(gates) == count
+          lines = Path(dump).read_text(errors="replace").splitlines()
+          locations = {}
+          for line in lines:
+              m = re.search(r'(#loc\w*)\s*=\s*loc\("[^"]+?":(\d+):\d+\)', line)
+              if m:
+                  locations[m[1]] = int(m[2])
+          by_gate = {}
+          for line in lines:
+              arr = re.search(r'RandIndices\s*=\s*\[([^\]]+)\]', line)
+              if not arr:
+                  continue
+              kind = re.search(r'\bsni_(and|ref)\b', line)
+              assert kind, "Cannot identify gadget kind"
+              indices = tuple(int(item.strip().split(":")[0]) for item in arr[1].split(","))
+              assert len(set(indices)) == len(indices) == 3
+              direct = re.search(r'loc\("[^"]+?":(\d+):\d+\)', line)
+              indirect = re.search(r'loc\((#loc\w*)\)', line)
+              loc = int(direct[1]) if direct else locations.get(indirect[1]) if indirect else None
+              if loc not in gates:
+                  print("Location syntax sample:", re.sub(r'RandIndices\s*=\s*\[[^\]]+\]', 'RandIndices=[...]', line[-500:]))
+                  raise ValueError("Missing input source line")
+              key = loc, kind[1]
+              assert key not in by_gate
+              by_gate[key] = indices
+          assert set(by_gate) == {(loc, kind) for loc in gates for kind in ('and','ref')}, (len(by_gate),count)
+          uses = collections.defaultdict(set)
+          for (loc, _), indices in by_gate.items():
+              for index in indices:
+                  uses[index].add(gates[loc] // 16)
+          histogram = collections.Counter(map(len, uses.values()))
+          print("Verified gadget assignments", len(by_gate))
+          print("Distinct mask indices", len(uses))
+          print("Round membership histogram", sorted(histogram.items()))
+          print("Mask indices shared across rounds",sum(n for k,n in histogram.items() if k>1))
+          PY
+          ulimit -c 0
+          ulimit -s 131072
+          ulimit -v 6291456
+          "$src/build/saireda" --help-hidden > help.txt 2>&1
+          opt=$(grep -Eo -- '--(mlir-)?print-ir-after(=| )' help.txt | head -1 | tr -d '= ')
+          debug=$(grep -Eo -- '--(mlir-)?print-debuginfo' help.txt | head -1)
+          echo "IR flags $opt $debug"
+          for design in AesSboxCanright AesFullCanright; do
+            f="$design.fir"
+            python3 order.py "$src/designs/$design.lo.fir" "$f"
+            if [[ "$design" == AesSboxCanright ]]; then n=40; else n=6400; fi
+            timeout -k 5 680 "$src/build/saireda" -i="$f" --insert-combinatorial-logic-hierarchy --xag-transformation --set-share-attribute --insert-gadgets='masking=doubleSni' --flatten-combinatorial-logic-hierarchy --distribute-randomness='order=2 activeOrder=0 rule=sni uniqueRand=non' "$opt=distribute-randomness" "$debug" --pass-statistics > "$design.log" 2>&1
+            python3 count.py "$f" "$design.log" "$n"
+          done
